@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <g id="pion">
+      <circle cx="512" cy="286" r="138"/>
+      <rect x="356" y="414" width="312" height="62" rx="31"/>
+      <path d="M426 466c4 130-52 218-138 304h448c-86-86-142-174-138-304z"/>
+      <rect x="236" y="756" width="552" height="112" rx="40"/>
+    </g>
+    <clipPath id="courbe"><path d="M0 704 176 616 306 668 704 540 852 296 1024 388V1024H0Z"/></clipPath>
+  </defs>
+  <path fill="#1f201c" d="M0 0h1024v1024H0z"/>
+  <use href="#pion" fill="#f5f4ef"/>
+  <g clip-path="url(#courbe)">
+    <path fill="#f5f4ef" d="M0 0h1024v1024H0z"/>
+    <use href="#pion" fill="#1f201c"/>
+  </g>
+  <circle cx="852" cy="296" r="62" fill="#e2701f"/>
+</svg>

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Échecs</title>
+<meta name="description" content="Relis tes parties chess.com avec Stockfish 18 : chaque coup noté, le meilleur coup fléché, ta précision.">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#f5f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Échecs">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="apple-touch-startup-image" href="icons/splash-light.png" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait) and (prefers-color-scheme: light)">
+<link rel="apple-touch-startup-image" href="icons/splash-dark.png" media="(device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait) and (prefers-color-scheme: dark)">
+<link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="pieces.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+
+<main id="home">
+  <header class="home-bar">
+    <h1><button id="account" type="button"><span></span></button></h1>
+    <button id="refresh" class="tool" type="button" aria-label="Actualiser les parties"></button>
+    <button id="add" class="tool" type="button" aria-label="Importer une partie"></button>
+  </header>
+  <aside id="install" class="install" hidden></aside>
+  <div id="filters" class="filters" role="group" aria-label="Cadence"></div>
+  <p id="notice" class="notice" role="status"></p>
+  <div id="games"></div>
+  <button id="older" class="quiet" type="button" hidden></button>
+</main>
+
+<section id="game" class="game" aria-label="Relecture de la partie" inert>
+  <header class="game-bar">
+    <button id="back" class="back" type="button"></button>
+    <p id="outcome"></p>
+    <button id="flip" class="tool" type="button" aria-label="Retourner l’échiquier"></button>
+    <button id="openSheet" class="tool" type="button" aria-label="Feuille de partie"></button>
+  </header>
+  <div id="top" class="player"></div>
+  <div class="table">
+    <div id="bar" class="bar" aria-hidden="true"><i></i></div>
+    <div id="board" class="board"></div>
+  </div>
+  <div id="bottom" class="player"></div>
+  <div id="verdict" class="verdict" aria-live="polite"></div>
+  <footer class="dock">
+    <div id="scrub" class="scrub" role="slider" tabindex="0" aria-label="Coup affiché" aria-valuemin="0"></div>
+    <div class="transport">
+      <button id="prev" type="button" aria-label="Coup précédent"></button>
+      <button id="next" type="button" aria-label="Coup suivant"></button>
+      <button id="faults" class="faults" type="button"></button>
+    </div>
+  </footer>
+</section>
+
+<dialog id="sheet" class="sheet" aria-labelledby="sheetTitle">
+  <header class="grip">
+    <h2 id="sheetTitle" tabindex="-1" autofocus>Feuille de partie</h2>
+    <button class="tool close" type="button" aria-label="Fermer"></button>
+  </header>
+  <div class="sheet-body">
+    <table id="tally" class="tally"></table>
+    <div id="moves" class="moves"></div>
+    <dl id="facts" class="facts"></dl>
+    <div class="rerun">
+      <label for="depth">Profondeur à utiliser</label>
+      <span class="pick">
+        <select id="depth">
+          <option value="12">Rapide (12)</option>
+          <option value="15">Normale (15)</option>
+          <option value="18">Profonde (18)</option>
+          <option value="21">Très profonde (21)</option>
+        </select>
+      </span>
+      <button id="rerun" class="quiet" type="button">Relancer l’analyse</button>
+    </div>
+    <p class="fine">Les catégories suivent les définitions de chess.com, la précision la méthode publique de Lichess. Les calculs exacts de chess.com sont secrets : un coup peut y être classé autrement, et la précision différer de quelques points.</p>
+    <button id="drop" class="quiet danger" type="button" hidden>Supprimer cette partie</button>
+  </div>
+</dialog>
+
+<dialog id="accountSheet" class="sheet" aria-labelledby="accountTitle">
+  <header class="grip">
+    <h2 id="accountTitle" tabindex="-1" autofocus>Compte chess.com</h2>
+    <button class="tool close" type="button" aria-label="Fermer"></button>
+  </header>
+  <form class="sheet-body" id="accountForm" autocomplete="off">
+    <label for="user">Pseudo</label>
+    <input id="user" name="pseudo" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go" required>
+    <button class="go">Charger mes parties</button>
+    <p class="fine">Les parties chess.com sont publiques, aucun mot de passe n’est demandé.</p>
+  </form>
+</dialog>
+
+<dialog id="importSheet" class="sheet" aria-labelledby="importTitle">
+  <header class="grip">
+    <h2 id="importTitle" tabindex="-1" autofocus>Importer une partie</h2>
+    <button class="tool close" type="button" aria-label="Fermer"></button>
+  </header>
+  <form class="sheet-body" id="importForm">
+    <label for="pgn">PGN de la partie (chess.com, Lichess ou autre)</label>
+    <textarea id="pgn" rows="7" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="1. e4 e5 2. Nf3 Nc6 …"></textarea>
+    <p id="importError" class="notice bad" role="alert"></p>
+    <button id="importGo" class="go"></button>
+  </form>
+</dialog>
+
+</body>
+</html>

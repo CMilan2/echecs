@@ -179,7 +179,8 @@ function parseInfo(line) {
   const words = line.split(' ');
   const out = {};
   for (let i = 0; i < words.length; i++) {
-    if (words[i] === 'score') out[words[i + 1]] = Number(words[i + 2]);
+    if (words[i] === 'depth' && out.depth == null) out.depth = Number(words[i + 1]);
+    else if (words[i] === 'score') out[words[i + 1]] = Number(words[i + 2]);
     else if (words[i] === 'pv') {
       out.pv = words.slice(i + 1, i + 9); // huit demi-coups suffisent à l'affichage
       break;
@@ -214,7 +215,11 @@ function dismiss() {
   if (running) return;
   for (const starting of team.splice(0)) starting?.then((engine) => engine.kill(), () => {});
 }
-document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && dismiss());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden') return;
+  dismiss();
+  rest();
+});
 
 // Les instances se répartissent la partie par blocs de positions qui se suivent, et chaque bloc
 // part d'une mémoire vide : les notes sont les mêmes à chaque analyse, quel que soit l'appareil.
@@ -281,4 +286,53 @@ export async function analyse({ todo, depth, signal, examine, onProgress }) {
     clearTimeout(dismissal);
     dismissal = setTimeout(dismiss, 20000);
   }
+}
+
+/* ---------- À la demande : les coups qu'on essaie ---------- */
+
+// Une instance à part, pour répondre tout de suite même pendant l'analyse de la partie.
+let solo = null;
+let ticket = 0;
+let idle = null;
+
+// Évalue `fen` et rend compte à chaque profondeur atteinte (onInfo). Une nouvelle demande interrompt
+// la précédente, qui rend alors null.
+export async function think(fen, depth, onInfo) {
+  const mine = ++ticket;
+  clearTimeout(idle);
+  const sources = await loadEngine();
+  if (mine !== ticket) return null;
+  if (!solo) {
+    const starting = Engine.start(sources);
+    const forget = () => {
+      if (solo === starting) solo = null;
+    };
+    starting.then((engine) => engine.gone.then(forget), forget);
+    solo = starting;
+  }
+  const engine = await solo;
+  if (mine !== ticket) return null;
+  engine.stop(); // la recherche précédente s'arrête, la nouvelle part juste après
+  let last = {};
+  try {
+    const line = await engine.ask([`position fen ${fen}`, `go depth ${depth}`], 'bestmove', 60000, (info) => {
+      if (mine !== ticket || !info.startsWith('info') || !info.includes(' pv ') || info.includes('bound')) return;
+      last = parseInfo(info);
+      onInfo?.(last);
+    });
+    if (mine !== ticket) return null;
+    idle = setTimeout(rest, 60000);
+    return { ...last, best: line.split(' ')[1] };
+  } catch (error) {
+    if (mine !== ticket) return null;
+    throw error;
+  }
+}
+
+// Congédie cette instance : écran de la partie quitté, app en arrière-plan, rien à faire depuis une minute.
+export function rest() {
+  clearTimeout(idle);
+  ticket++;
+  solo?.then((engine) => engine.kill(), () => {});
+  solo = null;
 }

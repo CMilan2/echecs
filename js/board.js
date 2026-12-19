@@ -4,6 +4,7 @@ import { mark } from './icons.js';
 
 const FILES = 'abcdefgh';
 const still = matchMedia('(prefers-reduced-motion: reduce)');
+const NAMES = { q: 'Dame', r: 'Tour', b: 'Fou', n: 'Cavalier' };
 
 export class Board {
   constructor(el) {
@@ -11,8 +12,9 @@ export class Board {
     this.pieces = new Map(); // case -> { el, type }
     el.innerHTML = `
       <span class="coords"></span>
-      <i class="hl"></i><i class="hl"></i>
+      <i class="hl"></i><i class="hl"></i><i class="sel" hidden></i>
       <div class="pieces"></div>
+      <div class="targets"></div>
       <svg class="arrow" viewBox="0 0 8 8" aria-hidden="true"></svg>
       <span class="badge"></span>`;
     this.coords = el.querySelector('.coords');
@@ -20,6 +22,52 @@ export class Board {
     this.layer = el.querySelector('.pieces');
     this.arrow = el.querySelector('.arrow');
     this.badge = el.querySelector('.badge');
+    this.sel = el.querySelector('.sel');
+    this.targets = el.querySelector('.targets');
+  }
+
+  // Case sous le doigt, ou null hors de l'échiquier.
+  squareAt(clientX, clientY) {
+    const box = this.el.getBoundingClientRect();
+    const x = Math.floor(((clientX - box.left) / box.width) * 8);
+    const y = Math.floor(((clientY - box.top) / box.height) * 8);
+    if (x < 0 || x > 7 || y < 0 || y > 7) return null;
+    return this.flipped ? FILES[7 - x] + (y + 1) : FILES[x] + (8 - y);
+  }
+
+  // Pièce touchée et cases où elle peut aller : [{ to, capture }].
+  select(square, targets = []) {
+    this.sel.hidden = !square;
+    if (square) moveTo(this.sel, this.at(square));
+    this.targets.innerHTML = targets
+      .map(({ to, capture }) => {
+        const [x, y] = this.at(to);
+        return `<i class="${capture ? 'ring' : 'dot'}" style="transform:translate(${x * 100}%,${y * 100}%)"></i>`;
+      })
+      .join('');
+  }
+
+  // Promotion : quatre pièces en colonne depuis la case d'arrivée. Renvoie « q », « r », « b », « n », ou null.
+  choose(square, color) {
+    return new Promise((resolve) => {
+      const [x, y] = this.at(square);
+      const way = y < 4 ? 1 : -1;
+      const pick = document.createElement('div');
+      pick.className = 'promo';
+      pick.innerHTML = ['q', 'n', 'r', 'b']
+        .map(
+          (p, k) =>
+            `<button type="button" data-piece="${p}" aria-label="${NAMES[p]}" style="transform:translate(${x * 100}%,${(y + way * k) * 100}%)"><i class="${color}${p.toUpperCase()}"></i></button>`
+        )
+        .join('');
+      pick.addEventListener('click', (e) => {
+        e.stopPropagation();
+        pick.remove();
+        resolve(e.target.closest('button')?.dataset.piece ?? null);
+      });
+      this.el.append(pick);
+      pick.querySelector('button').focus({ preventScroll: true });
+    });
   }
 
   // Colonne et rangée à l'écran (0 à 7, depuis le coin en haut à gauche).

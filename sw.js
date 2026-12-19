@@ -1,7 +1,7 @@
 // Garde l'app sur le téléphone pour qu'elle s'ouvre sans réseau.
 // Après une modification d'un fichier, changer VERSION : la nouvelle version
 // est téléchargée en arrière-plan et sert au lancement suivant.
-const VERSION = '3';
+const VERSION = '4';
 const APP = `app-${VERSION}`;
 const ENGINE = 'engine-18.0.8'; // rempli par js/engine.js, conservé d'une version à l'autre
 
@@ -25,6 +25,7 @@ const FILES = [
   'js/icons.js',
   'js/store.js',
   'js/tactics.js',
+  'js/trends.js',
   'vendor/chess.js',
 ];
 

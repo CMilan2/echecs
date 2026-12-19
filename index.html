@@ -27,12 +27,14 @@
 <main id="home">
   <header class="home-bar">
     <h1><button id="account" type="button"><span></span></button></h1>
+    <button id="trends" class="tool" type="button" aria-label="Tendances"></button>
     <button id="refresh" class="tool" type="button" aria-label="Actualiser les parties"></button>
-    <button id="add" class="tool" type="button" aria-label="Importer une partie"></button>
+    <button id="add" class="tool" type="button" aria-label="Coller une partie copiée"></button>
   </header>
   <aside id="install" class="install" hidden></aside>
   <div id="filters" class="filters" role="group" aria-label="Cadence"></div>
   <p id="notice" class="notice" role="status"></p>
+  <button id="batchNote" class="batch-note" type="button" hidden></button>
   <div id="games"></div>
   <button id="older" class="quiet" type="button" hidden></button>
 </main>
@@ -87,6 +89,33 @@
   </div>
 </dialog>
 
+<dialog id="trendsSheet" class="sheet" aria-labelledby="trendsTitle">
+  <header class="grip">
+    <h2 id="trendsTitle" tabindex="-1" autofocus>Tendances</h2>
+    <button class="tool close" type="button" aria-label="Fermer"></button>
+  </header>
+  <div id="trendsBody" class="sheet-body">
+    <div id="tFilters" class="filters" role="group" aria-label="Cadence"></div>
+    <p id="tSpan" class="t-span"></p>
+    <section id="tAccSec" class="t-sec" aria-labelledby="tAccTitle">
+      <h3 id="tAccTitle">Précision</h3>
+      <div id="tAcc"></div>
+      <p id="tBatchText" class="t-note" role="status"></p>
+      <button id="tBatchGo" class="quiet" type="button" hidden></button>
+    </section>
+    <section id="tOpSec" class="t-sec" aria-labelledby="tOpTitle">
+      <h3 id="tOpTitle">Ouvertures</h3>
+      <div id="tOps"></div>
+    </section>
+    <section id="tClockSec" class="t-sec" aria-labelledby="tClockTitle">
+      <h3 id="tClockTitle">Pendule</h3>
+      <div id="tClock"></div>
+    </section>
+    <button id="tMore" class="quiet" type="button" hidden></button>
+    <p class="fine">Les tendances portent sur les parties chargées dans la liste. La précision ne compte que les parties analysées.</p>
+  </div>
+</dialog>
+
 <dialog id="accountSheet" class="sheet" aria-labelledby="accountTitle">
   <header class="grip">
     <h2 id="accountTitle" tabindex="-1" autofocus>Compte chess.com</h2>
@@ -102,11 +131,11 @@
 
 <dialog id="importSheet" class="sheet" aria-labelledby="importTitle">
   <header class="grip">
-    <h2 id="importTitle" tabindex="-1" autofocus>Importer une partie</h2>
+    <h2 id="importTitle" tabindex="-1" autofocus>Coller une partie</h2>
     <button class="tool close" type="button" aria-label="Fermer"></button>
   </header>
   <form class="sheet-body" id="importForm">
-    <label for="pgn">PGN de la partie (chess.com, Lichess ou autre)</label>
+    <label for="pgn">PGN de la partie, ou son lien chess.com</label>
     <textarea id="pgn" rows="7" spellcheck="false" autocapitalize="none" autocorrect="off" placeholder="1. e4 e5 2. Nf3 Nc6 …"></textarea>
     <p id="importError" class="notice bad" role="alert"></p>
     <button id="importGo" class="go"></button>

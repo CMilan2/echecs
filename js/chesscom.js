@@ -1,6 +1,6 @@
 // Parties publiques de chess.com (API ouverte, sans mot de passe) et parties importées.
 // Les deux donnent la même fiche :
-// { key, url, pgn, at, pace, opening, white, black, me, mine, result, how, imported }
+// { key, url, uuid, pgn, at, pace, opening, white, black, me, mine, result, how, imported, timed }
 
 const API = 'https://api.chess.com/pub/player/';
 
@@ -66,6 +66,7 @@ function fromApi(g, user) {
   return {
     key: g.url,
     url: g.url,
+    uuid: g.uuid ?? null, // le PGN de chess.com ne cite la partie que par cet identifiant
     pgn: g.pgn,
     at: g.end_time * 1000,
     pace: g.time_class,
@@ -95,11 +96,15 @@ export function fromPgn(pgn, headers, moves, user) {
   const winner = mate ? last.color : score === '1-0' ? 'w' : score === '0-1' ? 'b' : null;
   const result = !winner ? (score === '1/2-1/2' ? 'draw' : null) : winner === me ? 'win' : 'loss';
 
+  const link = headers.Link || headers.Site || '';
+  const ended = endOf(headers);
   return {
     key: `pgn:${hash(moves.map((m) => m.san).join(' ') + white.name + black.name + (headers.Date || ''))}`,
-    url: /^https:\/\/(www\.)?(chess\.com|lichess\.org)\//.test(headers.Link || headers.Site || '') ? headers.Link || headers.Site : null,
+    url: /^https:\/\/(www\.)?(chess\.com|lichess\.org)\//.test(link) ? link : null,
+    uuid: gameId(link),
     pgn,
-    at: Date.now(),
+    at: ended ?? Date.now(),
+    timed: ended != null,
     pace: paceOf(headers.TimeControl),
     opening: openingName(headers.ECOUrl) || name(headers.Opening),
     white,
@@ -110,6 +115,20 @@ export function fromPgn(pgn, headers, moves, user) {
     how: howFromHeaders(result, winner, mine, mate ? 'checkmate' : headers.Termination || ''),
     imported: true,
   };
+}
+
+// Numéro ou identifiant d'une partie chess.com, dans un lien ou un texte de partage.
+export function gameId(text = '') {
+  const match = text.match(/chess\.com\/\S*?(?:live|daily)\/(?:game\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{5,})/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+// Fin de la partie d'après les en-têtes de chess.com (« EndDate », « EndTime », en UTC).
+function endOf(headers) {
+  const [y, m, d] = (headers.EndDate || headers.UTCDate || '').split('.').map(Number);
+  const [h, min, s] = (headers.EndTime || headers.UTCTime || '').split(/[: ]/).map(Number);
+  if (!y || !m || !d || Number.isNaN(h) || headers.Timezone !== 'UTC') return null;
+  return Date.UTC(y, m - 1, d, h, min || 0, s || 0);
 }
 
 function howFromHeaders(result, winner, mine, termination) {
@@ -148,7 +167,15 @@ function openingName(url) {
     .replace(/[-.]*\d+\.+.*$/, '')
     .replace(/-/g, ' ')
     .replace(/\b(King|Queen|Bishop|Alekhine|Petrov|Bird|Owen)s\b/g, '$1’s') // l'adresse perd les apostrophes
+    .replace(HYPHENS, '$1-$2') // et les traits d'union
     .trim();
+}
+const HYPHENS = /\b(Caro|Nimzo|Bogo|Semi|Blackmar|Smith) (Kann|Indian|Slav|Diemer|Larsen|Morra)\b/g;
+
+// Les mois gardés sur le téléphone avant la version 4 ont « Caro Kann » sans trait d'union.
+export function tidy(entry) {
+  for (const g of entry.games) g.opening = g.opening.replace(HYPHENS, '$1-$2');
+  return entry;
 }
 
 function hash(text) {

@@ -1,12 +1,15 @@
 // Écrans, gestes et enchaînements. La lecture des parties est dans game.js,
 // le moteur dans engine.js, la mémoire dans store.js.
-import { parsePgn, readEval, rate, rivals, tally, lineToSan, moveNumber, KINDS, KIND_ORDER, isFault, isFeat } from './game.js';
-import { fetchMonths, fetchMonth, monthOf, fromPgn, ChesscomError } from './chesscom.js';
-import { loadEngine, analyse } from './engine.js';
+import { Chess } from '../vendor/chess.js';
+import { parsePgn, readEval, rate, rivals, tally, lineToSan, moveNumber, describe, judgeMove, KINDS, KIND_ORDER, isFault, isFeat } from './game.js';
+import { isBook } from './book.js';
+import { fetchMonths, fetchMonth, monthOf, fromPgn, gameId, tidy, ChesscomError } from './chesscom.js';
+import { loadEngine, analyse, think, rest } from './engine.js';
 import * as store from './store.js';
 import { prefs } from './store.js';
 import { Board } from './board.js';
 import { Scrubber, curveSvg } from './curve.js';
+import { clocksOf, clockCurves, clockChart, pressure, accuracyChart, family, kindsCode, mean, median } from './trends.js';
 import { icons, paces, mark } from './icons.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -24,6 +27,7 @@ const S = {
   games: [],
   game: null, // partie ouverte
   ply: 0,
+  explore: null, // variante essayée sur l'échiquier : { base, line, at }
   flipped: false,
 };
 
@@ -80,7 +84,29 @@ function notice(text, bad = false) {
 }
 
 function gather() {
-  S.games = [...[...S.loaded.values()].flatMap((m) => m.games), ...S.imports.values()].sort((a, b) => b.at - a.at);
+  const played = [...S.loaded.values()].flatMap((m) => m.games);
+  // Une partie collée avant que chess.com la publie : la version de chess.com prend le relais.
+  const byId = new Map(played.filter((g) => g.uuid).map((g) => [g.uuid, g]));
+  for (const [key, record] of S.imports) {
+    const twin = record.uuid && (byId.get(record.uuid) ?? played.find((g) => g.url.endsWith(`/${record.uuid}`)));
+    if (twin && S.game?.key !== key && job?.game.key !== key) {
+      S.imports.delete(key);
+      adopt(key, twin.key);
+    }
+  }
+  S.games = [...played, ...S.imports.values()].sort((a, b) => b.at - a.at);
+}
+
+// L'analyse faite sur la partie collée sert telle quelle : ce sont les mêmes coups.
+async function adopt(from, to) {
+  const [review, analysis] = await Promise.all([store.get('reviews', from), store.get('analyses', from)]);
+  if (review && !S.reviews.has(to)) {
+    S.reviews.set(to, review);
+    await Promise.all([store.set('reviews', to, review), analysis && store.set('analyses', to, analysis)]);
+    updateRow(to);
+  }
+  S.reviews.delete(from);
+  await Promise.all(['imports', 'reviews', 'analyses'].map((s) => store.remove(s, from)));
 }
 
 function rowHtml(g) {
@@ -100,7 +126,7 @@ function rowHtml(g) {
     <span class="score">${gems ? `${mark('brilliant')}<span class="vh">${plural(gems, 'coup brillant', 'coups brillants')}, </span>` : ''}${
       acc == null ? '' : `<span class="vh">précision</span>${score(acc)}`
     }</span>
-    <span class="meta">${paces[g.pace]?.icon ?? ''}<span>${g.imported ? 'PGN' : clock.format(g.at)}</span>${
+    <span class="meta">${paces[g.pace]?.icon ?? ''}<span>${g.imported && !g.timed ? 'PGN' : clock.format(g.at)}</span>${
       g.mine ? `<span>${g.me === 'w' ? 'Blancs' : 'Noirs'}</span>` : ''
     }<span class="op">${esc(g.opening)}</span></span>
     ${review ? `<span class="ribbon">${curveSvg(review.curve, g.me)}</span>` : ''}
@@ -141,6 +167,7 @@ function renderList() {
     const { year, month } = monthOf(next);
     ui.older.textContent = `Charger ${monthName.format(new Date(year, month - 1, 1))}`;
   }
+  paintTrends();
 }
 
 function updateRow(key) {
@@ -159,6 +186,7 @@ const finished = (month, at) => at > monthOf(month).end;
 
 async function loadMonth(user, month, { fresh = false } = {}) {
   let entry = fresh ? null : await store.get('months', cacheKey(user, month));
+  if (entry) tidy(entry);
   if (!entry || (!finished(month, entry.at) && navigator.onLine)) {
     try {
       entry = { at: Date.now(), games: await fetchMonth(month, user) };
@@ -186,6 +214,7 @@ async function showCached() {
     const entry = await store.get('months', cacheKey(user, month));
     if (user !== S.user) return;
     if (!entry) continue;
+    tidy(entry);
     S.loaded.set(month, entry);
     count += entry.games.length;
   }
@@ -238,7 +267,7 @@ async function doRefresh() {
 /* Analyse                                                             */
 /* ================================================================== */
 
-let job = null; // { game, controller }
+let job = null; // { game, controller, batch }
 
 function buildGame(record) {
   const parsed = parsePgn(record.pgn);
@@ -255,6 +284,19 @@ function buildGame(record) {
     download: null,
   };
   return settle(game);
+}
+
+// La partie avec ce qui a déjà été analysé, sur ce téléphone.
+async function loadGame(record) {
+  const game = buildGame(record);
+  const saved = await store.get('analyses', record.key);
+  if (saved?.raws.length === game.fens.length) {
+    game.raws = saved.raws;
+    game.seconds = saved.seconds ?? game.seconds; // absents des analyses d'avant la version 3
+    game.depth = saved.depth;
+    settle(game);
+  }
+  return game;
 }
 
 function settle(game) {
@@ -290,14 +332,17 @@ function save(game, soon) {
   clearTimeout(saveTimer);
   saveTimer = null;
   const counts = tally(game);
+  const before = S.reviews.get(game.key);
   const review = {
     depth: game.depth,
     done: rated(game),
     acc: { w: counts.w.acc, b: counts.b.acc },
     brilliant: { w: counts.w.n.brilliant || 0, b: counts.b.n.brilliant || 0 },
     curve: curveOf(game),
+    kinds: kindsCode(game.verdicts), // pour les tendances : la note de chaque coup
   };
   S.reviews.set(game.key, review);
+  if (review.done && !before?.done) trendsChanged();
   updateRow(game.key);
   store.set('reviews', game.key, review);
   store.set('analyses', game.key, { depth: game.depth, raws: game.raws, seconds: game.seconds });
@@ -395,25 +440,23 @@ async function openGame(key, options) {
 async function enterGame(key, { ply = 0, push = true, instant = false } = {}) {
   const record = S.games.find((g) => g.key === key);
   if (!record) return;
+  // La partie qu'on ouvre passe avant l'analyse des tendances, qui reprendra au retour.
+  if (job?.batch && job.game.key !== key) job.controller.abort();
   let game = job?.game.key === key ? job.game : null;
   if (!game) {
     try {
-      game = buildGame(record);
+      game = await loadGame(record);
     } catch {
       notice('Cette partie n’est pas lisible.', true);
       return;
-    }
-    const saved = await store.get('analyses', key);
-    if (saved?.raws.length === game.fens.length) {
-      game.raws = saved.raws;
-      game.seconds = saved.seconds ?? game.seconds; // absents des analyses d'avant la version 3
-      game.depth = saved.depth;
-      settle(game);
     }
   }
   S.game = game;
   S.ply = Math.min(ply, game.moves.length);
   S.flipped = game.me === 'b';
+  S.explore = null;
+  notes.clear();
+  unpick();
 
   $('#outcome').textContent = game.how;
   scrubber.ply = S.ply;
@@ -435,6 +478,10 @@ function closeGame({ instant = false } = {}) {
   if (!S.game) return;
   document.querySelectorAll('dialog[open]').forEach((d) => d.close());
   S.game = null;
+  S.explore = null;
+  notes.clear();
+  unpick();
+  rest();
   show(false, instant);
   remember();
 }
@@ -455,15 +502,45 @@ function remember() {
 const myFaults = (game) =>
   game.moves.flatMap((m, i) => (isFault(game.verdicts[i]) && (!game.mine || m.color === game.me) ? [i + 1] : []));
 
+// Aller à un coup de la partie. Une variante en cours est quittée.
 function go(ply) {
   const game = S.game;
   if (!game) return;
   const to = Math.max(0, Math.min(game.moves.length, ply));
-  if (to === S.ply) return;
-  const slide = Math.abs(to - S.ply) === 1;
+  const away = S.explore;
+  if (away) {
+    S.explore = null;
+    S.ply = away.base;
+  } else if (to === S.ply) return;
+  const slide = Math.abs(to - S.ply) + (away ? away.at : 0) === 1;
   S.ply = to;
+  unpick();
   ui.verdict.scrollTop = 0;
   paint(slide);
+}
+
+// Un coup en avant ou en arrière : dans la variante quand on en essaie une, sinon dans la partie.
+function walk(delta) {
+  const ex = S.explore;
+  if (!ex) return go(S.ply + delta);
+  const to = ex.at + delta;
+  if (to < 0) return leaveExplore();
+  if (to > ex.line.length) return;
+  ex.at = to;
+  unpick();
+  ui.verdict.scrollTop = 0;
+  paint(true);
+  ensure();
+}
+
+function leaveExplore() {
+  const ex = S.explore;
+  if (!ex) return;
+  S.explore = null;
+  S.ply = ex.base;
+  unpick();
+  ui.verdict.scrollTop = 0;
+  paint(ex.at === 1);
 }
 
 function nextFault() {
@@ -503,6 +580,7 @@ function paintCurve() {
 
 function paint(slide = false) {
   const game = S.game;
+  if (S.explore) return paintExplore(slide);
   const i = S.ply - 1;
   const move = game.moves[i] ?? null;
   const verdict = game.verdicts[i] ?? null;
@@ -519,23 +597,17 @@ function paint(slide = false) {
     slide,
   });
 
-  const wp = now?.wp ?? 50;
-  ui.bar.className = `bar near-${near}`;
-  ui.bar.firstElementChild.style.transform = `scaleY(${(near === 'w' ? wp : 100 - wp) / 100})`;
-
+  paintBar(now?.wp ?? 50);
   const counts = tally(game);
-  const player = (c) => {
-    const p = c === 'w' ? game.white : game.black;
-    const acc = rated(game) ? counts[c].acc : null;
-    return `<i class="side ${c}"></i><b>${esc(p.name)}</b><small>${esc(p.rating)}</small>${
-      acc == null ? '' : `<output aria-label="Précision">${score(acc)}</output>`
-    }`;
-  };
-  $('#top').innerHTML = player(near === 'w' ? 'b' : 'w');
-  $('#bottom').innerHTML = player(near);
+  paintPlayers(game, counts);
 
   const html = move ? moveHtml(game, i, verdict) : startHtml(game, counts);
-  if (html !== verdictHtml) ui.verdict.innerHTML = verdictHtml = html;
+  if (html !== verdictHtml) {
+    ui.verdict.innerHTML = verdictHtml = html;
+    // L'astuce passe après le bilan : sur un petit écran, elle ne doit pas le faire défiler.
+    const tip = $('.tip', ui.verdict);
+    if (tip && ui.verdict.scrollHeight > ui.verdict.clientHeight) tip.hidden = true;
+  }
 
   scrubber.move(S.ply, move ? `${moveNumber(game, i)} ${move.san}${verdict ? `, ${KINDS[verdict.kind].label}` : ''}` : 'Position de départ');
   $('#prev').disabled = S.ply === 0;
@@ -549,6 +621,25 @@ function paint(slide = false) {
     !faults.length && game.status === 'done'
       ? 'Aucune erreur'
       : `${label}${faults.length ? ` <b>${rank ? `${rank}/` : ''}${faults.length}</b>` : ''}`;
+}
+
+function paintBar(wp) {
+  const near = S.flipped ? 'b' : 'w';
+  ui.bar.className = `bar near-${near}`;
+  ui.bar.firstElementChild.style.transform = `scaleY(${(near === 'w' ? wp : 100 - wp) / 100})`;
+}
+
+function paintPlayers(game, counts) {
+  const near = S.flipped ? 'b' : 'w';
+  const player = (c) => {
+    const p = c === 'w' ? game.white : game.black;
+    const acc = rated(game) ? counts[c].acc : null;
+    return `<i class="side ${c}"></i><b>${esc(p.name)}</b><small>${esc(p.rating)}</small>${
+      acc == null ? '' : `<output aria-label="Précision">${score(acc)}</output>`
+    }`;
+  };
+  $('#top').innerHTML = player(near === 'w' ? 'b' : 'w');
+  $('#bottom').innerHTML = player(near);
 }
 
 // Avant le premier coup : où en est l'analyse, puis le bilan.
@@ -586,7 +677,7 @@ function startHtml(game, counts) {
     ).join('')}</div>
     <div class="turning">${gem ? link('Brillant', gem) : ''}${
       worst && game.verdicts[worst - 1].loss >= 10 ? link('Le tournant', worst) : ''
-    }</div>`;
+    }</div>${prefs.get('explored', false) ? '' : '<p class="soft tip">Touche une pièce pour essayer un autre coup.</p>'}`;
 }
 
 function moveHtml(game, i, verdict) {
@@ -647,6 +738,185 @@ function moveHtml(game, i, verdict) {
   return html;
 }
 
+/* ================================================================== */
+/* Essayer d'autres coups                                              */
+/* ================================================================== */
+
+// S.explore : { base, line: [{ uci, san, color, from, to, fen, position }], at, failed }
+// La variante part de la position `base` de la partie ; `at` est la position affichée (0 = celle de la partie).
+const notes = new Map(); // fen -> { eval, depth, final } : ce que Stockfish a dit des positions essayées
+let picked = null; // pièce touchée : { square, moves }
+
+const fenAt = (k) => (k ? S.explore.line[k - 1].fen : S.game.fens[S.explore.base]);
+const positionAt = (k) => (k ? S.explore.line[k - 1].position : S.game.positions[S.explore.base]);
+const shownFen = () => (S.explore ? fenAt(S.explore.at) : S.game.fens[S.ply]);
+const paintSoon = () => S.game && paintAnalysis(S.game);
+
+// Évaluation d'une position de la variante. Celle de départ a souvent déjà la sienne, venue de l'analyse.
+function noteOf(k) {
+  if (k === 0 && S.game.evals[S.explore.base]) return { eval: S.game.evals[S.explore.base], final: true };
+  const position = positionAt(k);
+  if (position.over) return { eval: readEval(position, null), final: true };
+  return notes.get(fenAt(k)) ?? null;
+}
+
+function unpick() {
+  picked = null;
+  board.select(null);
+}
+
+function touch(square) {
+  const target = picked?.moves.find((m) => m.to === square);
+  if (target) return tryMove(target);
+  const chess = new Chess(shownFen());
+  const piece = chess.get(square);
+  if (!piece || piece.color !== chess.turn() || picked?.square === square) return unpick();
+  picked = { square, moves: chess.moves({ square, verbose: true }) };
+  const targets = new Map(picked.moves.map((m) => [m.to, { to: m.to, capture: !!m.captured }]));
+  board.select(square, [...targets.values()]);
+}
+
+async function tryMove(target) {
+  const fen = shownFen();
+  unpick();
+  const promotion = target.promotion ? await board.choose(target.to, target.color) : undefined;
+  if ((target.promotion && !promotion) || !S.game || shownFen() !== fen) return;
+  const move = new Chess(fen).move({ from: target.from, to: target.to, promotion });
+  const game = S.game;
+  // Le coup de la partie : on avance simplement dans la partie, ou dans la variante.
+  if (!S.explore && game.moves[S.ply]?.uci === move.lan) return go(S.ply + 1);
+  if (S.explore?.line[S.explore.at]?.uci === move.lan) return walk(1);
+
+  S.explore ??= { base: S.ply, line: [], at: 0 };
+  const ex = S.explore;
+  ex.line.length = ex.at; // un nouveau coup remplace la suite essayée avant
+  ex.line.push({ uci: move.lan, san: move.san, color: move.color, from: move.from, to: move.to, fen: move.after, position: describe(move.after) });
+  ex.at += 1;
+  ex.failed = false;
+  if (!prefs.get('explored', false)) prefs.set('explored', true);
+  ui.verdict.scrollTop = 0;
+  paint(true);
+  ensure();
+}
+
+// Fait évaluer ce qui manque autour de la position affichée : elle d'abord, puis celle d'avant.
+let thinking = null;
+async function ensure() {
+  const ex = S.explore;
+  if (!ex) return;
+  const k = [ex.at, ex.at - 1].find((j) => j >= 0 && !noteOf(j)?.final);
+  if (k == null) return;
+  const fen = fenAt(k);
+  if (thinking === fen) return;
+  thinking = fen;
+  const position = positionAt(k);
+  let raw = null;
+  try {
+    raw = await think(fen, Math.min(S.game.depth, 18), (info) => {
+      // Note provisoire, affichée pendant que Stockfish approfondit.
+      notes.set(fen, { eval: readEval(position, { ...info, best: info.pv?.[0] }), depth: info.depth, final: false });
+      if (S.explore && shownFen() === fen) paintSoon();
+    });
+  } catch (error) {
+    console.error(error);
+    if (S.explore === ex) ex.failed = true;
+  }
+  if (thinking === fen) thinking = null;
+  if (raw) notes.set(fen, { eval: readEval(position, raw), depth: raw.depth, final: true });
+  paintSoon();
+  if (raw) ensure();
+}
+
+function judgeTry(k) {
+  const ex = S.explore;
+  const book = ex.base <= S.game.theory && ex.line.slice(0, k).every((m) => isBook(m.fen));
+  return judgeMove(noteOf(k - 1).eval, noteOf(k).eval, ex.line[k - 1], { legal: positionAt(k - 1).legal, book });
+}
+
+function paintExplore(slide) {
+  const game = S.game;
+  const ex = S.explore;
+  const k = ex.at;
+  const move = ex.line[k - 1] ?? null;
+  const now = noteOf(k);
+  const before = move ? noteOf(k - 1) : null;
+  const verdict = move && before?.final && now?.final ? judgeTry(k) : null;
+
+  board.show({
+    fen: fenAt(k),
+    flipped: S.flipped,
+    move,
+    kind: verdict?.kind,
+    better: verdict && !NO_ADVICE.has(verdict.kind) ? before.eval.best : null,
+    slide,
+  });
+  paintBar(now?.eval.wp ?? before?.eval.wp ?? 50);
+  paintPlayers(game, tally(game));
+
+  const html = exploreHtml(k, move, verdict, now, before);
+  if (html !== verdictHtml) ui.verdict.innerHTML = verdictHtml = html;
+
+  scrubber.move(ex.base, 'Variante essayée');
+  $('#prev').disabled = false;
+  $('#next').disabled = k === ex.line.length;
+  ui.faults.disabled = false;
+  ui.faults.textContent = 'Revenir à la partie';
+}
+
+const SAYS_IF = {
+  best: 'serait le meilleur coup',
+  excellent: 'serait un très bon coup',
+  good: 'serait bon',
+  book: 'serait un coup théorique',
+  inaccuracy: 'serait une imprécision',
+  mistake: 'serait une erreur',
+  blunder: 'serait une gaffe',
+  forced: 'est le seul coup possible',
+};
+
+function exploreHtml(k, move, verdict, now, before) {
+  const game = S.game;
+  const ex = S.explore;
+  const value = `<output aria-label="Évaluation">${now?.eval.text ?? ''}</output>`;
+  if (!move) {
+    const from = ex.base ? `après ${moveNumber(game, ex.base - 1)} ${san(game.moves[ex.base - 1].san)}` : 'de départ';
+    return `<div class="v-head"><h2>Ta variante</h2>${value}</div>
+      <p class="soft">Elle part de la position ${from}. Avance pour la rejouer, ou touche une pièce pour essayer autre chose.</p>`;
+  }
+
+  const number = `${positionAt(k - 1).number}${move.color === 'w' ? '.' : '…'}`;
+  const name = `${number} ${san(move.san)}`;
+  if (!verdict) {
+    return `<div class="v-head"><h2>${name}</h2>${value}</div>
+      <p class="soft">${
+        ex.failed ? 'Stockfish n’a pas pu évaluer ce coup. Reviens à la partie, puis réessaie.' : `Stockfish réfléchit${now?.depth ? `, profondeur ${now.depth}` : ''}…`
+      }</p>`;
+  }
+
+  let html = `<div class="v-head">${mark(verdict.kind)}<h2>${name} ${SAYS_IF[verdict.kind]}</h2>${value}</div>`;
+  const over = positionAt(k).over;
+  if (over) html += `<p>${over === 'mate' ? 'Échec et mat.' : 'La partie serait nulle.'}</p>`;
+  if (!NO_ADVICE.has(verdict.kind)) {
+    const best = before.eval;
+    const line = lineToSan(fenAt(k - 1), best.pv?.length ? best.pv : [best.best], 6);
+    if (line.length) {
+      html += `<p>Le meilleur coup était <span class="better">${san(line[0].san)}</span>${
+        line.length > 1 ? ` <span class="line">puis ${line.slice(1).map((m) => san(m.san)).join(' ')}</span>` : ''
+      }</p>`;
+    }
+  }
+  if (['inaccuracy', 'mistake', 'blunder'].includes(verdict.kind)) {
+    const whose = !game.mine ? `Les chances des ${move.color === 'w' ? 'Blancs' : 'Noirs'}` : move.color === game.me ? 'Tes chances de gain' : 'Ses chances de gain';
+    html += `<p class="soft">${whose} passeraient de ${pct(verdict.from)} à ${pct(verdict.to)}.</p>`;
+  }
+  const real = game.moves[ex.base];
+  if (k === 1 && real) {
+    const kind = game.verdicts[ex.base]?.kind;
+    html += `<p class="soft">Dans la partie\u00a0: ${moveNumber(game, ex.base)} ${san(real.san)}${kind ? `, ${KINDS[kind].label.toLowerCase()}` : ''}.</p>`;
+  }
+  return html;
+}
+
 /* ---------- Feuille de partie ---------- */
 
 function paintSheet() {
@@ -693,6 +963,379 @@ function paintSheet() {
 function pgnDate(text = '') {
   const [y, m, d] = text.split('.').map(Number);
   return y && m && d ? dayYear.format(new Date(y, m - 1, d)) : '';
+}
+
+/* ================================================================== */
+/* Tendances                                                           */
+/* ================================================================== */
+
+const DAY = 864e5;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const num = new Intl.NumberFormat('fr-CH', { maximumFractionDigits: 1 });
+const monthWord = new Intl.DateTimeFormat('fr-CH', { month: 'long' });
+
+// Parties qui comptent : les siennes, datées (une partie collée sans heure fausserait les semaines).
+const counted = (g) => g.mine && g.result && (!g.imported || g.timed);
+const trendGames = () => S.games.filter((g) => counted(g) && (S.filter === 'all' || g.pace === S.filter));
+const accuracyOf = (g) => {
+  const review = S.reviews.get(g.key);
+  return review?.done ? review.acc[g.me] ?? null : null;
+};
+const analysed = (g) => !!S.reviews.get(g.key)?.done;
+
+// « du 2 novembre au 19 décembre », « du 1er au 19 décembre »
+function fromTo(a, b) {
+  const [A, B] = [new Date(a), new Date(b)];
+  const day = (d) => (d.getDate() === 1 ? '1er' : String(d.getDate()));
+  const yearA = A.getFullYear() !== B.getFullYear() ? ` ${A.getFullYear()}` : '';
+  const yearB = yearA || B.getFullYear() !== new Date().getFullYear() ? ` ${B.getFullYear()}` : '';
+  if (A.toDateString() === B.toDateString()) return `le ${day(B)} ${monthWord.format(B)}${yearB}`;
+  if (!yearA && A.getMonth() === B.getMonth()) return `du ${day(A)} au ${day(B)} ${monthWord.format(B)}${yearB}`;
+  return `du ${day(A)} ${monthWord.format(A)}${yearA} au ${day(B)} ${monthWord.format(B)}${yearB}`;
+}
+
+const seconds = (v) => `${num.format(v < 10 ? Math.round(v * 10) / 10 : Math.round(v))}\u00a0s`;
+const span = (s) => (s < 60 ? `${Math.round(s)}\u00a0s` : `${num.format(Math.round(s / 6) / 10)}\u00a0min`);
+function duration(ms) {
+  const min = Math.round(ms / 60e3);
+  if (min < 1) return 'moins d’une minute';
+  if (min < 60) return `${min}\u00a0min`;
+  return `${Math.floor(min / 60)}\u00a0h\u00a0${String(min % 60).padStart(2, '0')}`;
+}
+
+// Ne réécrit une zone que si son contenu change : le doigt ou VoiceOver y restent.
+const painted = new WeakMap();
+function setHtml(el, html) {
+  if (painted.get(el) === html) return;
+  painted.set(el, html);
+  el.innerHTML = html;
+}
+
+function chartWidth() {
+  const body = $('#trendsBody');
+  const style = getComputedStyle(body);
+  return Math.max(260, Math.round(body.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)));
+}
+
+let trendsTimer = null;
+function trendsChanged() {
+  clearTimeout(trendsTimer);
+  trendsTimer = setTimeout(paintTrends, 250);
+}
+
+function paintTrends() {
+  if (!$('#trendsSheet').open) return;
+  const all = S.games.filter(counted);
+  const played = Object.keys(paces).filter((p) => all.some((g) => g.pace === p));
+  if (S.filter !== 'all' && !played.includes(S.filter)) S.filter = 'all';
+  setHtml(
+    $('#tFilters'),
+    played.length < 2
+      ? ''
+      : [['all', 'Toutes'], ...played.map((p) => [p, paces[p].label])]
+          .map(([id, label]) => `<button type="button" data-pace="${id}" aria-pressed="${S.filter === id}">${label}</button>`)
+          .join('')
+  );
+
+  const games = trendGames();
+  const none = !games.length;
+  for (const id of ['#tAccSec', '#tOpSec', '#tClockSec']) $(id).hidden = none;
+  if (none) {
+    setHtml($('#tSpan'), S.filter === 'all' ? 'Aucune partie chargée pour l’instant.' : 'Aucune partie à cette cadence.');
+  } else {
+    const first = Math.min(...games.map((g) => g.at));
+    const last = Math.max(...games.map((g) => g.at));
+    setHtml($('#tSpan'), `${plural(games.length, 'partie', 'parties')}, ${fromTo(first, last)}.`);
+    paintAccuracy(games, first);
+    paintOpenings(games);
+    paintClock(games);
+    fillKinds(games);
+  }
+  paintBatch();
+
+  const next = nextMonth();
+  $('#tMore').hidden = !next;
+  if (next) {
+    const { year, month } = monthOf(next);
+    $('#tMore').textContent = `Ajouter ${monthName.format(new Date(year, month - 1, 1))}`;
+  }
+}
+
+/* ---------- Précision ---------- */
+
+function paintAccuracy(games, first) {
+  const points = games.flatMap((g) => {
+    const acc = accuracyOf(g);
+    return acc == null ? [] : [{ at: g.at, acc, result: g.result }];
+  });
+  if (!points.length) {
+    setHtml($('#tAcc'), '<p class="t-note">Aucune de ces parties n’est encore analysée. Lance l’analyse pour suivre ta précision semaine après semaine.</p>');
+    return;
+  }
+  const now = Date.now();
+  const recent = points.filter((p) => p.at > now - 7 * DAY).map((p) => p.acc);
+  const earlier = points.filter((p) => p.at <= now - 7 * DAY).map((p) => p.acc);
+  let head;
+  if (recent.length) {
+    const change = earlier.length >= 3 ? mean(recent) - mean(earlier) : null;
+    head = `<p class="t-big">${score(mean(recent))}</p><p>sur les 7 derniers jours, ${plural(recent.length, 'partie', 'parties')}${
+      change == null
+        ? ''
+        : `<br><span class="${change >= 0 ? 'up' : 'down'}">${change >= 0 ? '+' : '−'}${Math.abs(change).toFixed(1)}</span> par rapport à avant (${score(mean(earlier))})`
+    }</p>`;
+  } else {
+    head = `<p class="t-big">${score(mean(earlier))}</p><p>en moyenne, sur ${plural(earlier.length, 'partie analysée', 'parties analysées')}</p>`;
+  }
+  const chart = accuracyChart(points, first, now, chartWidth());
+  setHtml(
+    $('#tAcc'),
+    `<div class="t-head">${head}</div>${chart.svg}
+    <p class="t-key"><span><i class="win"></i>Victoire</span><span><i class="draw"></i>Nulle</span><span><i class="loss"></i>Défaite</span><span><i class="avg"></i>Moyenne ${
+      chart.weekly ? 'de la semaine' : 'du mois'
+    }</span></p>`
+  );
+}
+
+/* ---------- Ouvertures ---------- */
+
+const openedMore = new Set(); // listes dépliées, gardées d'un dessin à l'autre
+
+function paintOpenings(games) {
+  const rows = (list) =>
+    list
+      .map(
+        (o) => `<li><p class="t-op"><b>${esc(o.name)}</b><small>${plural(o.n, 'partie', 'parties')}${
+          o.acc.length ? `, précision ${score(mean(o.acc))}` : ''
+        }</small></p><p class="t-wdl" role="img" aria-label="${plural(o.win, 'victoire', 'victoires')}, ${plural(o.draw, 'nulle', 'nulles')}, ${plural(o.loss, 'défaite', 'défaites')}">${[
+          ['win', 'w'],
+          ['draw', 'd'],
+          ['loss', 'l'],
+        ]
+          .filter(([k]) => o[k])
+          .map(([k, c]) => `<span class="${c}" style="flex-grow:${o[k]}">${o[k]}</span>`)
+          .join('')}</p></li>`
+      )
+      .join('');
+  let html = '<p class="t-key"><span><i class="win"></i>Victoires</span><span><i class="draw"></i>Nulles</span><span><i class="loss"></i>Défaites</span></p>';
+  for (const [side, title] of [['w', 'Avec les Blancs'], ['b', 'Avec les Noirs']]) {
+    const mine = games.filter((g) => g.me === side);
+    if (!mine.length) continue;
+    const byName = new Map();
+    for (const g of mine) {
+      const name = family(g.opening);
+      const o = byName.get(name) ?? { name, n: 0, win: 0, draw: 0, loss: 0, acc: [] };
+      o.n++;
+      o[g.result]++;
+      const acc = accuracyOf(g);
+      if (acc != null) o.acc.push(acc);
+      byName.set(name, o);
+    }
+    const list = [...byName.values()].sort((a, b) => b.n - a.n || (b.win - b.loss) / b.n - (a.win - a.loss) / a.n);
+    const more = list.length - 5;
+    html += `<h4>${title}<small>${plural(mine.length, 'partie', 'parties')}</small></h4><ul class="t-ops">${rows(list.slice(0, 5))}</ul>`;
+    if (more > 0) {
+      html += `<details class="t-more" data-side="${side}"${openedMore.has(side) ? ' open' : ''}><summary>${
+        more > 1 ? `Les ${more} autres ouvertures` : 'Une autre ouverture'
+      }</summary><ul class="t-ops">${rows(list.slice(5))}</ul></details>`;
+    }
+  }
+  setHtml($('#tOps'), html);
+}
+
+/* ---------- Pendule ---------- */
+
+function paintClock(games) {
+  const curves = clockCurves(games);
+  $('#tClockSec').hidden = !curves.games;
+  if (!curves.games) return;
+
+  let html = '';
+  if (curves.upTo >= 5) {
+    const at = [20, 15, 10, 5].find((n) => n <= curves.upTo);
+    html += `${clockChart(curves, chartWidth())}
+      <p class="t-key"><span><i class="me"></i>Toi</span><span><i class="them"></i>Tes adversaires</span></p>
+      <p>Au ${at}<sup>e</sup> coup, il te reste en moyenne ${pct(curves.me[at] * 100)} de ton temps, contre ${pct(curves.them[at] * 100)} pour tes adversaires.</p>`;
+  }
+
+  const timedGames = games.filter((g) => g.pace !== 'daily');
+  const lost = timedGames.filter((g) => g.result === 'loss');
+  const won = timedGames.filter((g) => g.result === 'win');
+  const onTime = (list) => list.filter((g) => g.how.endsWith('au temps')).length;
+  if (lost.length || won.length) {
+    html += `<p>Au temps\u00a0: ${[
+      lost.length && `${plural(onTime(lost), 'défaite', 'défaites')} sur ${lost.length}`,
+      won.length && `${plural(onTime(won), 'victoire', 'victoires')} sur ${won.length}`,
+    ]
+      .filter(Boolean)
+      .join(' et ')}.</p>`;
+  }
+
+  const p = pressure(games, (g) => (analysed(g) ? S.reviews.get(g.key).kinds ?? null : null));
+  if (p.low.moves >= 8 && p.rest.moves >= 30) {
+    const low = (p.low.bad / p.low.moves) * 100;
+    const rest = (p.rest.bad / p.rest.moves) * 100;
+    const ratio = rest ? low / rest : null;
+    const bases = [...new Set(timedGames.map((g) => clocksOf(g)?.base).filter(Boolean))].sort((a, b) => a - b).slice(0, 2);
+    html += `<div class="t-pair">
+        <p><b>${pct(low)}</b><span>d’erreurs et de gaffes quand ta pendule est presque vide</span></p>
+        <p><b>${pct(rest)}</b><span>le reste du temps</span></p>
+      </div>
+      ${ratio >= 1.4 ? `<p>Avec la pendule presque vide, tu te trompes ${num.format(Math.round(ratio * 10) / 10)} fois plus souvent.</p>` : ''}
+      ${ratio != null && ratio < 0.8 ? '<p>Tu ne te trompes pas plus quand le temps presse : tes erreurs viennent d’ailleurs.</p>' : ''}
+      <p class="fine">Presque vide\u00a0: moins de 10\u00a0% du temps de départ (${bases.map((b) => `${span(Math.max(b * 0.1, 5))} en ${span(b)}`).join(', ')}). Sur ${num.format(p.low.moves + p.rest.moves)} de tes coups analysés, dont ${num.format(p.low.moves)} dans ce cas.</p>`;
+  } else if (games.some(analysed)) {
+    html += '<p class="fine">Pas encore assez de coups analysés joués avec la pendule presque vide pour comparer tes erreurs. Analyse plus de parties pour le voir.</p>';
+  }
+  if (p.spent.bad.length >= 5 && p.spent.other.length >= 20) {
+    html += `<p>Avant une erreur ou une gaffe, tu réfléchis ${seconds(median(p.spent.bad))} (en médiane), contre ${seconds(median(p.spent.other))} pour tes autres coups.</p>`;
+  }
+  setHtml($('#tClock'), html);
+}
+
+// Les analyses faites avant la version 4 n'ont pas gardé la note de chaque coup : on la retrouve une fois.
+const noKinds = new Set();
+let filling = false;
+async function fillKinds(games) {
+  if (filling) return;
+  const todo = games.filter((g) => analysed(g) && !S.reviews.get(g.key).kinds && !noKinds.has(g.key));
+  if (!todo.length) return;
+  filling = true;
+  try {
+    for (const g of todo) {
+      const review = S.reviews.get(g.key);
+      try {
+        const game = await loadGame(g);
+        if (!rated(game)) throw new Error('analyse incomplète');
+        review.kinds = kindsCode(game.verdicts);
+        await store.set('reviews', g.key, review);
+      } catch {
+        noKinds.add(g.key);
+      }
+      await sleep(0);
+    }
+  } finally {
+    filling = false;
+  }
+  trendsChanged();
+}
+
+/* ---------- Analyser toutes les parties ---------- */
+
+// Les parties passent l'une après l'autre. Une partie ouverte passe avant : la file attend qu'on revienne
+// à la liste, et l'analyse interrompue reprend où elle s'était arrêtée.
+const batch = { keys: [], total: 0, done: 0, analysed: 0, spent: 0, running: false, stop: false, failed: false };
+
+function startBatch() {
+  if (batch.running) return;
+  const keys = trendGames().filter((g) => !analysed(g)).map((g) => g.key);
+  if (!keys.length) return;
+  Object.assign(batch, { keys, total: keys.length, done: 0, analysed: 0, spent: 0, running: true, stop: false, failed: false });
+  paintBatch();
+  runBatch()
+    .catch((error) => console.error(error))
+    .finally(() => {
+      batch.running = false;
+      paintBatch();
+      trendsChanged();
+    });
+}
+
+function stopBatch() {
+  batch.stop = true;
+  if (job?.batch) job.controller.abort();
+}
+
+async function runBatch() {
+  let failures = 0;
+  while (batch.keys.length && !batch.stop) {
+    if (S.game || job || document.visibilityState !== 'visible') {
+      await sleep(1000);
+      continue;
+    }
+    const key = batch.keys[0];
+    const record = S.games.find((g) => g.key === key);
+    let game = null;
+    if (record && !analysed(record)) {
+      try {
+        game = await loadGame(record);
+      } catch { /* illisible : on passe */ }
+    }
+    if (!game) {
+      batch.keys.shift();
+      batch.done++;
+      paintBatch();
+      continue;
+    }
+    if (batch.stop || S.game || job) continue;
+    const started = Date.now();
+    const running = startAnalysis(game);
+    job.batch = true;
+    await running;
+    if (game.status === 'idle') continue; // interrompue : elle reprendra où elle en est
+    batch.keys.shift();
+    batch.done++;
+    if (game.status === 'done') {
+      batch.analysed++;
+      batch.spent += Date.now() - started;
+      failures = 0;
+    } else if (++failures >= 2) {
+      batch.failed = true;
+      break;
+    }
+    paintBatch();
+  }
+}
+
+function paintBatch() {
+  const note = $('#batchNote');
+  note.hidden = !batch.running;
+  if (batch.running) note.textContent = `Analyse de tes parties\u00a0: ${batch.done} sur ${batch.total}`;
+  if (!$('#trendsSheet').open) return;
+
+  const games = trendGames();
+  const missing = games.filter((g) => !analysed(g)).length;
+  const go = $('#tBatchGo');
+  let text;
+  if (batch.running) {
+    const left = batch.analysed ? `, encore environ ${duration((batch.spent / batch.analysed) * batch.keys.length)}` : '';
+    text = batch.stop ? 'Arrêt de l’analyse…' : `Analyse en cours\u00a0: ${batch.done} sur ${batch.total}${left}. Garde l’app ouverte\u00a0; tu peux fermer cette fiche.`;
+    go.textContent = 'Arrêter';
+    go.hidden = batch.stop;
+  } else {
+    const done = games.length - missing;
+    text = batch.failed
+      ? 'Stockfish s’est arrêté. Réessaie dans un moment.'
+      : !games.length ? ''
+      : !missing ? (games.length === 1 ? 'La partie est analysée.' : `Les ${games.length} parties sont analysées.`)
+      : done ? `${done} sur ${plural(games.length, 'partie analysée', 'parties analysées')}.`
+      : ''; // le bloc Précision le dit déjà
+    go.textContent = missing === 1 ? 'Analyser la partie restante' : done ? `Analyser les ${missing} autres` : `Analyser les ${missing} parties`;
+    go.hidden = !missing;
+  }
+  setHtml($('#tBatchText'), text);
+}
+
+async function openTrends() {
+  openSheet('#trendsSheet');
+  paintTrends();
+  // Pas encore quatre semaines de parties : le mois d'avant est ajouté pour voir une tendance.
+  const months = [...S.loaded.keys()].map((m) => monthOf(m)).map(({ year, month }) => new Date(year, month - 1, 1).getTime());
+  if (navigator.onLine && nextMonth() && months.length && Math.min(...months) > Date.now() - 28 * DAY) {
+    await loadOlder().catch(() => {});
+  }
+}
+
+async function loadOlder() {
+  ui.older.disabled = $('#tMore').disabled = true;
+  try {
+    await loadMonth(S.user, nextMonth());
+    notice('');
+  } catch {
+    notice('Ce mois n’a pas pu être chargé. Vérifie ta connexion.', true);
+    throw new Error('mois');
+  } finally {
+    ui.older.disabled = $('#tMore').disabled = false;
+  }
 }
 
 /* ================================================================== */
@@ -747,6 +1390,7 @@ for (const sheet of document.querySelectorAll('.sheet')) {
 $('#account').insertAdjacentHTML('beforeend', icons.down);
 $('#add').innerHTML = icons.plus;
 ui.refresh.innerHTML = icons.refresh;
+$('#trends').innerHTML = icons.trend;
 $('#back').innerHTML = `${icons.back}Parties`;
 $('#flip').innerHTML = icons.flip;
 $('#openSheet').innerHTML = icons.sheet;
@@ -765,16 +1409,23 @@ ui.filters.addEventListener('click', (e) => {
   renderList();
 });
 ui.refresh.addEventListener('click', refresh);
-ui.older.addEventListener('click', async () => {
-  ui.older.disabled = true;
-  try {
-    await loadMonth(S.user, nextMonth());
-    notice('');
-  } catch {
-    notice('Ce mois n’a pas pu être chargé. Vérifie ta connexion.', true);
-  }
-  ui.older.disabled = false;
+ui.older.addEventListener('click', () => loadOlder().catch(() => {}));
+
+$('#trends').addEventListener('click', openTrends);
+$('#batchNote').addEventListener('click', openTrends);
+$('#tFilters').addEventListener('click', (e) => {
+  const button = e.target.closest('button');
+  if (!button) return;
+  S.filter = button.dataset.pace;
+  renderList(); // la liste suit, et redessine les tendances
 });
+$('#tBatchGo').addEventListener('click', () => (batch.running ? stopBatch() : startBatch()));
+$('#tMore').addEventListener('click', () => loadOlder().catch(() => {}));
+$('#tOps').addEventListener('toggle', (e) => {
+  const side = e.target.dataset?.side;
+  if (side) e.target.open ? openedMore.add(side) : openedMore.delete(side);
+}, true);
+addEventListener('resize', () => $('#trendsSheet').open && trendsChanged());
 
 $('#account').addEventListener('click', () => {
   $('#user').value = S.user;
@@ -788,6 +1439,7 @@ $('#accountForm').addEventListener('submit', async (e) => {
   $('#user').blur();
   $('#accountSheet').close();
   if (user !== S.user) {
+    stopBatch();
     S.user = user;
     prefs.set('user', user);
     notice('');
@@ -797,15 +1449,66 @@ $('#accountForm').addEventListener('submit', async (e) => {
   refresh();
 });
 
-// Un seul bouton : cadre vide, il colle ce qui a été copié dans chess.com et lance l'analyse.
+/* ---------- Coller une partie ---------- */
+
+const NOTHING = 'Rien à coller pour l’instant. Copie d’abord la partie dans chess.com (menu Partager), ou colle son PGN ici.';
+
+// Ce qu'on a copié dans chess.com : le PGN de la partie, ou son lien. Renvoie { key } de la partie
+// à ouvrir, ou { problem } pour dire pourquoi ce n'est pas possible.
+async function readGame(text) {
+  if (!text) return { problem: NOTHING };
+  let parsed = null;
+  try {
+    parsed = parsePgn(text);
+  } catch { /* pas un PGN : peut-être un lien */ }
+
+  if (parsed) {
+    const record = fromPgn(text, parsed.headers, parsed.moves, S.user);
+    const twin = record.uuid && findGame(record.uuid);
+    if (twin) return { key: twin.key };
+    S.imports.set(record.key, record);
+    await store.set('imports', record.key, record);
+    gather();
+    renderList();
+    return { key: record.key };
+  }
+
+  const id = gameId(text);
+  if (!id) {
+    return { problem: 'Ce que tu as copié n’est pas une partie. Il faut son PGN, qui commence par la liste des coups («\u00a01. e4 e5 2. Nf3\u00a0»), ou son lien chess.com.' };
+  }
+  let game = findGame(id);
+  if (!game) {
+    await refresh();
+    game = findGame(id);
+  }
+  if (game) return { key: game.key };
+  return { problem: 'chess.com n’a pas encore publié cette partie dans la liste. En attendant, copie son PGN (menu Partager de la partie dans chess.com) et colle-le ici.' };
+}
+
+const findGame = (id) => S.games.find((g) => !g.imported && (g.uuid === id || g.url.endsWith(`/${id}`)));
+
+// Le bouton + colle directement ce qui a été copié. Rien d'utilisable : la fiche, pour coller à la main.
+$('#add').addEventListener('click', async () => {
+  const text = navigator.clipboard?.readText ? await navigator.clipboard.readText().catch(() => null) : null;
+  if (text?.trim()) {
+    const { key, problem } = await readGame(text.trim());
+    if (key) return openGame(key);
+    return openImport(problem);
+  }
+  openImport();
+});
+
+function openImport(problem = '') {
+  $('#importError').textContent = problem;
+  labelImport();
+  openSheet('#importSheet');
+}
+
+// Cadre vide : le bouton colle ce qui a été copié et lance l'analyse.
 const labelImport = () => {
   $('#importGo').textContent = $('#pgn').value.trim() || !navigator.clipboard?.readText ? 'Analyser la partie' : 'Coller et analyser';
 };
-$('#add').addEventListener('click', () => {
-  $('#importError').textContent = '';
-  labelImport();
-  openSheet('#importSheet');
-});
 $('#pgn').addEventListener('input', () => {
   $('#importError').textContent = '';
   labelImport();
@@ -816,25 +1519,15 @@ $('#importForm').addEventListener('submit', async (e) => {
     $('#pgn').value = (await navigator.clipboard?.readText().catch(() => '')) ?? '';
     labelImport();
   }
-  const pgn = $('#pgn').value.trim();
-  let record;
-  try {
-    const { headers, moves } = parsePgn(pgn);
-    record = fromPgn(pgn, headers, moves, S.user);
-  } catch {
-    $('#importError').textContent = pgn
-      ? 'Ce texte n’est pas un PGN lisible. Il doit contenir la liste des coups, du type «\u00a01. e4 e5 2. Nf3\u00a0».'
-      : 'Rien à coller pour l’instant. Copie d’abord le PGN de la partie, ou colle-le dans le cadre.';
+  const { key, problem } = await readGame($('#pgn').value.trim());
+  if (!key) {
+    $('#importError').textContent = problem;
     return;
   }
   $('#pgn').blur();
   $('#pgn').value = '';
   $('#importSheet').close();
-  S.imports.set(record.key, record);
-  await store.set('imports', record.key, record);
-  gather();
-  renderList();
-  openGame(record.key);
+  openGame(key);
 });
 
 /* ---------- Partie ---------- */
@@ -857,6 +1550,7 @@ addEventListener('popstate', (e) => {
 
 $('#flip').addEventListener('click', () => {
   S.flipped = !S.flipped;
+  unpick();
   paintCurve();
   paint();
 });
@@ -864,7 +1558,7 @@ $('#openSheet').addEventListener('click', () => {
   paintSheet();
   openSheet('#sheet');
 });
-ui.faults.addEventListener('click', nextFault);
+ui.faults.addEventListener('click', () => (S.explore ? leaveExplore() : nextFault()));
 ui.verdict.addEventListener('click', (e) => {
   const button = e.target.closest('button');
   if (button?.dataset.ply) go(Number(button.dataset.ply));
@@ -884,7 +1578,7 @@ for (const [id, step] of [['#prev', -1], ['#next', 1]]) {
     held = false;
     const repeat = () => {
       held = true;
-      go(S.ply + step);
+      walk(step);
       timer = button.disabled ? null : setTimeout(repeat, 130);
     };
     timer = setTimeout(repeat, 420);
@@ -892,35 +1586,45 @@ for (const [id, step] of [['#prev', -1], ['#next', 1]]) {
   for (const type of ['pointerup', 'pointerleave', 'pointercancel']) button.addEventListener(type, stop);
   button.addEventListener('contextmenu', (e) => e.preventDefault());
   button.addEventListener('click', () => {
-    if (!held) go(S.ply + step);
+    if (!held) walk(step);
     held = false;
   });
 }
 
 // Balayer l'échiquier : vers la gauche pour avancer, vers la droite pour reculer.
+// Toucher une pièce, puis une case : essayer un autre coup.
 {
   let start = null;
+  let swiped = false;
   const el = $('#board');
   el.addEventListener('pointerdown', (e) => {
     // Le bord gauche appartient au geste de retour d'iOS.
     start = e.clientX < 24 ? null : { x: e.clientX, y: e.clientY };
+    swiped = false;
   });
   el.addEventListener('pointermove', (e) => {
     if (!start || !(e.buttons & 1)) return;
     const dx = e.clientX - start.x;
     if (Math.abs(dx) < 28 || Math.abs(dx) < Math.abs(e.clientY - start.y) * 1.4) return;
     start = null;
-    go(S.ply + (dx < 0 ? 1 : -1));
+    swiped = true;
+    walk(dx < 0 ? 1 : -1);
   });
   for (const type of ['pointerup', 'pointercancel']) el.addEventListener(type, () => (start = null));
+  el.addEventListener('click', (e) => {
+    if (!S.game || swiped) return;
+    const square = board.squareAt(e.clientX, e.clientY);
+    if (square) touch(square);
+  });
 }
 
 addEventListener('keydown', (e) => {
   if (!S.game || $('dialog[open]') || e.metaKey || e.ctrlKey || e.altKey) return;
-  const to = { ArrowLeft: S.ply - 1, ArrowRight: S.ply + 1, Home: 0, End: Infinity }[e.key];
+  const to = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[e.key];
   if (to === undefined) return;
   e.preventDefault();
-  go(to);
+  if (Math.abs(to) === 1) walk(to);
+  else go(to < 0 ? 0 : Infinity);
 });
 
 /* ---------- Feuille de partie ---------- */

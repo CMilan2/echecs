@@ -2,6 +2,12 @@
 
 Relecture de parties chess.com avec Stockfish 18, pour téléphone. C'est un site statique sans étape de compilation : les fichiers servis sont le code source.
 
+## Utiliser
+
+- **+** colle la partie copiée dans chess.com (son PGN ou son lien) et lance l'analyse.
+- Dans une partie, toucher une pièce puis une case pour essayer un autre coup : Stockfish le note comme ceux de la partie. **Revenir à la partie** ou le curseur ramènent à la partie.
+- Le bouton en forme de courbe ouvre les **Tendances** : précision semaine après semaine, résultats par ouverture, pendule. **Analyser les autres** analyse d'un coup les parties qui ne le sont pas encore ; une partie ouverte passe avant.
+
 ## Mettre en ligne
 
 L'installation et le mode hors ligne demandent une adresse en https.
@@ -20,6 +26,7 @@ L'installation et le mode hors ligne demandent une adresse en https.
 ## Modifier
 
 - `js/app.js` : écrans et gestes. `js/engine.js` : Stockfish. `js/chesscom.js` : parties. `js/store.js` : mémoire du téléphone.
+- `js/trends.js` : calculs et graphiques des tendances.
 - `js/game.js` : barème des coups. `js/tactics.js` : sacrifices (coups brillants). `js/book.js` : ouvertures connues (coups théoriques).
 - Couleurs des catégories : en haut de `app.css`.
 - Pseudo affiché au premier lancement : `DEFAULT_USER` dans `js/app.js`.

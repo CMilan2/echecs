@@ -68,7 +68,7 @@ export function parsePgn(pgn) {
 }
 
 // Ce qu'il faut savoir d'une position sans interroger le moteur.
-function describe(fen) {
+export function describe(fen) {
   const chess = new Chess(fen);
   const legal = chess.moves().length;
   const turn = chess.turn();
@@ -182,6 +182,25 @@ function rank(game, i, { loss, from, to, second }) {
   if (loss < 10) return { kind: 'inaccuracy' };
   if (loss < 20) return { kind: 'mistake' };
   return { kind: 'blunder' };
+}
+
+// Un coup essayé hors de la partie : mêmes seuils, sans les catégories qui demandent toute la partie
+// (brillant, excellent, manqué). before et after : évaluations des positions qui l'encadrent.
+export function judgeMove(before, after, move, { legal, book }) {
+  const side = (wp) => (move.color === 'w' ? wp : 100 - wp);
+  const from = side(before.wp);
+  const to = side(after.wp);
+  const loss = Math.max(0, from - to);
+  const kind =
+    legal === 1 ? 'forced'
+    : book && loss < 10 ? 'book'
+    : before.best === move.uci ? 'best'
+    : loss < 2 ? 'excellent'
+    : loss < 5 ? 'good'
+    : loss < 10 ? 'inaccuracy'
+    : loss < 20 ? 'mistake'
+    : 'blunder';
+  return { kind, loss, from, to, accuracy: moveAccuracy(loss) };
 }
 
 // Précisions et décompte par camp.

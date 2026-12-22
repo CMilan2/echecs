@@ -103,8 +103,13 @@
       <p id="tBatchText" class="t-note" role="status"></p>
       <button id="tBatchGo" class="quiet" type="button" hidden></button>
     </section>
+    <section id="tWhySec" class="t-sec" aria-labelledby="tWhyTitle">
+      <h3 id="tWhyTitle">D’où viennent tes erreurs</h3>
+      <div id="tWhys"></div>
+    </section>
     <section id="tOpSec" class="t-sec" aria-labelledby="tOpTitle">
       <h3 id="tOpTitle">Ouvertures</h3>
+      <button id="tRep" class="quiet" type="button">Explorer mon répertoire</button>
       <div id="tOps"></div>
     </section>
     <section id="tClockSec" class="t-sec" aria-labelledby="tClockTitle">
@@ -113,6 +118,19 @@
     </section>
     <button id="tMore" class="quiet" type="button" hidden></button>
     <p class="fine">Les tendances portent sur les parties chargées dans la liste. La précision ne compte que les parties analysées.</p>
+  </div>
+</dialog>
+
+<dialog id="repSheet" class="sheet" aria-labelledby="repTitle">
+  <header class="grip">
+    <h2 id="repTitle" tabindex="-1" autofocus>Répertoire</h2>
+    <button class="tool close" type="button" aria-label="Fermer"></button>
+  </header>
+  <div class="sheet-body">
+    <div id="rSides" class="filters" role="group" aria-label="Couleur"></div>
+    <div id="rBoard" class="board"></div>
+    <nav id="rPath" class="r-path" aria-label="Coups choisis"></nav>
+    <div id="rBody" class="t-sec"></div>
   </div>
 </dialog>
 
@@ -126,6 +144,11 @@
     <input id="user" name="pseudo" type="text" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go" required>
     <button class="go">Charger mes parties</button>
     <p class="fine">Les parties chess.com sont publiques, aucun mot de passe n’est demandé.</p>
+    <div class="switch">
+      <label for="auto">Analyser automatiquement mes nouvelles parties</label>
+      <input id="auto" type="checkbox" role="switch">
+    </div>
+    <p class="fine">Celles des sept derniers jours, dès que tu ouvres l’app.</p>
   </form>
 </dialog>
 

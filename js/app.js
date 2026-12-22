@@ -10,6 +10,8 @@ import { prefs } from './store.js';
 import { Board } from './board.js';
 import { Scrubber, curveSvg } from './curve.js';
 import { clocksOf, clockCurves, clockChart, pressure, accuracyChart, family, kindsCode, mean, median } from './trends.js';
+import { explain, whyText, whyCode, groupAt, citesReply, GROUPS } from './why.js';
+import { buildRepertoire, bookMoves, walkTo, results, ROOT } from './repertoire.js';
 import { icons, paces, mark } from './icons.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -250,6 +252,7 @@ async function doRefresh() {
     }
     if (user !== S.user) return;
     readAt = Date.now();
+    autoAnalyse();
     notice([...S.loaded.values()].some((m) => m.games.length) ? '' : `Aucune partie trouvée pour ${user}.`);
     renderList();
   } catch (error) {
@@ -259,6 +262,7 @@ async function doRefresh() {
     if (code === 'unknown') notice(`Le pseudo «\u00a0${user}\u00a0» n’existe pas sur chess.com. Touche-le pour le corriger.`, true);
     else if (code === 'offline') {
       notice(have ? 'Pas de connexion\u00a0: voici les parties déjà chargées.' : 'chess.com est injoignable. Vérifie ta connexion, puis actualise.', !have);
+      autoAnalyse(); // les parties déjà chargées s'analysent sans réseau
     } else notice('chess.com ne répond pas correctement pour l’instant. Réessaie dans une minute.', true);
   }
 }
@@ -316,6 +320,23 @@ function setSecond(game, i, { cp, mate, best }) {
   rate(game, [i]);
 }
 
+// Raison d'une erreur, ou null si le matériel ne l'explique pas. Gardée avec le verdict, qui change
+// quand l'évaluation change.
+function reasonOf(game, i) {
+  const verdict = game.verdicts[i];
+  if (!isFault(verdict)) return null;
+  if (verdict.why === undefined) {
+    try {
+      verdict.why = explain({ fen: game.fens[i], uci: game.moves[i].uci, prev: game.moves[i - 1], before: game.evals[i], after: game.evals[i + 1] });
+    } catch (error) {
+      console.error(error);
+      verdict.why = null;
+    }
+  }
+  return verdict.why;
+}
+const whysCode = (game) => game.verdicts.map((v, i) => (isFault(v) ? whyCode(reasonOf(game, i)) : '-')).join('');
+
 const rated = (game) => game.evals.every(Boolean);
 const unfinished = (game) =>
   game.positions.flatMap((_, i) => (!game.evals[i] || (game.moves[i] && !game.seconds[i] && rivals(game, i)) ? [i] : []));
@@ -340,6 +361,7 @@ function save(game, soon) {
     brilliant: { w: counts.w.n.brilliant || 0, b: counts.b.n.brilliant || 0 },
     curve: curveOf(game),
     kinds: kindsCode(game.verdicts), // pour les tendances : la note de chaque coup
+    whys: rated(game) ? whysCode(game) : null, // et la raison de chaque erreur
   };
   S.reviews.set(game.key, review);
   if (review.done && !before?.done) trendsChanged();
@@ -348,10 +370,10 @@ function save(game, soon) {
   store.set('analyses', game.key, { depth: game.depth, raws: game.raws, seconds: game.seconds });
 }
 
-async function startAnalysis(game, { fresh = false } = {}) {
+async function startAnalysis(game, { fresh = false, quiet = false } = {}) {
   job?.controller.abort();
   const controller = new AbortController();
-  job = { game, controller };
+  job = { game, controller, quiet };
   if (fresh) {
     game.raws.fill(null);
     game.seconds.fill(null);
@@ -359,7 +381,7 @@ async function startAnalysis(game, { fresh = false } = {}) {
     settle(game);
   }
   game.status = 'running';
-  keepAwake(true);
+  keepAwake(!quiet); // une analyse que personne n'a demandée ne garde pas l'écran allumé
   paintAnalysis(game);
   let status;
   try {
@@ -472,6 +494,10 @@ async function enterGame(key, { ply = 0, push = true, instant = false } = {}) {
     game.status = 'done';
     paint();
   } else if (job?.game !== game) startAnalysis(game);
+  else if (job.quiet) {
+    job.quiet = false; // on la regarde, maintenant
+    keepAwake(true);
+  }
 }
 
 function closeGame({ instant = false } = {}) {
@@ -721,6 +747,10 @@ function moveHtml(game, i, verdict) {
   if (isFault(verdict)) {
     const own = move.color === game.me;
     const whose = !game.mine ? `Les chances des ${move.color === 'w' ? 'Blancs' : 'Noirs'}` : own ? 'Tes chances de gain' : 'Ses chances de gain';
+    const reason = reasonOf(game, i);
+    if (reason && !(reason.motif === 'missedMate' && verdict.mate)) {
+      html += `<p class="why">${whyText(reason, { color: move.color, me: game.mine ? game.me : null, san })}</p>`;
+    }
     html += '<p class="soft">';
     if (kind === 'miss') {
       const slip = !game.mine
@@ -729,7 +759,7 @@ function moveHtml(game, i, verdict) {
       html += verdict.mate ? `Il y avait mat en ${verdict.mate}. ` : `${slip} avec ${san(game.moves[i - 1].san)}. `;
     }
     html += `${whose} passent de ${pct(verdict.from)} à ${pct(verdict.to)}.`;
-    if ((kind === 'mistake' || kind === 'blunder') && after.pv?.length) {
+    if ((kind === 'mistake' || kind === 'blunder') && after.pv?.length && !citesReply(reason)) {
       const reply = lineToSan(game.fens[i + 1], after.pv, 1)[0];
       if (reply) html += ` ${!game.mine ? 'La meilleure réponse est' : own ? 'La meilleure réponse adverse est' : 'Ta meilleure réponse est'} ${san(reply.san)}.`;
     }
@@ -790,7 +820,7 @@ async function tryMove(target) {
   S.explore ??= { base: S.ply, line: [], at: 0 };
   const ex = S.explore;
   ex.line.length = ex.at; // un nouveau coup remplace la suite essayée avant
-  ex.line.push({ uci: move.lan, san: move.san, color: move.color, from: move.from, to: move.to, fen: move.after, position: describe(move.after) });
+  ex.line.push({ uci: move.lan, san: move.san, color: move.color, from: move.from, to: move.to, fen: move.after, position: describe(move.after), taken: move.captured ?? null });
   ex.at += 1;
   ex.failed = false;
   if (!prefs.get('explored', false)) prefs.set('explored', true);
@@ -907,6 +937,9 @@ function exploreHtml(k, move, verdict, now, before) {
   }
   if (['inaccuracy', 'mistake', 'blunder'].includes(verdict.kind)) {
     const whose = !game.mine ? `Les chances des ${move.color === 'w' ? 'Blancs' : 'Noirs'}` : move.color === game.me ? 'Tes chances de gain' : 'Ses chances de gain';
+    // Les deux évaluations sont définitives ici : la raison ne changera plus.
+    move.why ??= [explain({ fen: fenAt(k - 1), uci: move.uci, prev: ex.line[k - 2] ?? game.moves[ex.base - 1], before: before.eval, after: now.eval })];
+    if (move.why[0]) html += `<p class="why">${whyText(move.why[0], { color: move.color, me: game.mine ? game.me : null, san })}</p>`;
     html += `<p class="soft">${whose} passeraient de ${pct(verdict.from)} à ${pct(verdict.to)}.</p>`;
   }
   const real = game.moves[ex.base];
@@ -972,6 +1005,7 @@ function pgnDate(text = '') {
 const DAY = 864e5;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const num = new Intl.NumberFormat('fr-CH', { maximumFractionDigits: 1 });
+const shortDay = new Intl.DateTimeFormat('fr-CH', { day: 'numeric', month: 'short' });
 const monthWord = new Intl.DateTimeFormat('fr-CH', { month: 'long' });
 
 // Parties qui comptent : les siennes, datées (une partie collée sans heure fausserait les semaines).
@@ -1039,7 +1073,7 @@ function paintTrends() {
 
   const games = trendGames();
   const none = !games.length;
-  for (const id of ['#tAccSec', '#tOpSec', '#tClockSec']) $(id).hidden = none;
+  for (const id of ['#tAccSec', '#tWhySec', '#tOpSec', '#tClockSec']) $(id).hidden = none;
   if (none) {
     setHtml($('#tSpan'), S.filter === 'all' ? 'Aucune partie chargée pour l’instant.' : 'Aucune partie à cette cadence.');
   } else {
@@ -1047,6 +1081,7 @@ function paintTrends() {
     const last = Math.max(...games.map((g) => g.at));
     setHtml($('#tSpan'), `${plural(games.length, 'partie', 'parties')}, ${fromTo(first, last)}.`);
     paintAccuracy(games, first);
+    paintWhys(games);
     paintOpenings(games);
     paintClock(games);
     fillKinds(games);
@@ -1093,6 +1128,53 @@ function paintAccuracy(games, first) {
     <p class="t-key"><span><i class="win"></i>Victoire</span><span><i class="draw"></i>Nulle</span><span><i class="loss"></i>Défaite</span><span><i class="avg"></i>Moyenne ${
       chart.weekly ? 'de la semaine' : 'du mois'
     }</span></p>`
+  );
+}
+
+/* ---------- Pourquoi tu te trompes ---------- */
+
+const openedWhy = new Set();
+const SERIOUS = new Set(['mistake', 'miss', 'blunder'].map((k) => String.fromCharCode(97 + KIND_ORDER.indexOf(k))));
+
+function paintWhys(games) {
+  const known = games.filter((g) => analysed(g) && S.reviews.get(g.key).whys);
+  const found = new Map(GROUPS.map((g) => [g.id, []]));
+  let total = 0;
+  for (const g of known) {
+    const { whys, kinds } = S.reviews.get(g.key);
+    for (let i = g.me === 'w' ? 0 : 1; i < whys.length; i += 2) {
+      if (!SERIOUS.has(kinds[i])) continue;
+      const id = groupAt(whys, i);
+      if (!id) continue;
+      total++;
+      found.get(id).push({ g, ply: i + 1 });
+    }
+  }
+  $('#tWhySec').hidden = !total;
+  if (!total) return;
+  // Les erreurs sans explication ferment la liste, même nombreuses : on ne peut rien en apprendre ici.
+  const rows = GROUPS.filter((x) => found.get(x.id).length).sort(
+    (a, b) => (a.id === 'other') - (b.id === 'other') || found.get(b.id).length - found.get(a.id).length
+  );
+  const most = Math.max(...rows.map((x) => found.get(x.id).length));
+  const html = rows
+    .map((x) => {
+      const list = found.get(x.id); // de la partie la plus récente à la plus ancienne
+      const recent = list
+        .slice(0, 6)
+        .map(({ g, ply }) => {
+          const foe = g.me === 'w' ? g.black : g.white;
+          return `<li><button type="button" data-key="${esc(g.key)}" data-ply="${ply}"><span>Contre ${esc(foe.name)}, coup ${(ply + 1) >> 1}</span><small>${shortDay.format(g.at)}</small></button></li>`;
+        })
+        .join('');
+      return `<details data-why="${x.id}"${openedWhy.has(x.id) ? ' open' : ''}><summary><span class="w-name">${x.label}</span><b>${list.length}</b><i style="width:${
+        (list.length / most) * 100
+      }%"></i></summary><ul>${recent}</ul></details>`;
+    })
+    .join('');
+  setHtml(
+    $('#tWhys'),
+    `<p class="t-note">${plural(total, 'erreur, manqué ou gaffe', 'erreurs, manqués et gaffes')} sur ${plural(known.length, 'partie analysée', 'parties analysées')}. Touche une ligne pour revoir les derniers exemples.</p><div class="t-whys">${html}</div>`
   );
 }
 
@@ -1192,12 +1274,12 @@ function paintClock(games) {
   setHtml($('#tClock'), html);
 }
 
-// Les analyses faites avant la version 4 n'ont pas gardé la note de chaque coup : on la retrouve une fois.
+// Les analyses faites avant la version 5 n'ont pas gardé la note et la raison de chaque coup : on les retrouve une fois.
 const noKinds = new Set();
 let filling = false;
 async function fillKinds(games) {
   if (filling) return;
-  const todo = games.filter((g) => analysed(g) && !S.reviews.get(g.key).kinds && !noKinds.has(g.key));
+  const todo = games.filter((g) => analysed(g) && !(S.reviews.get(g.key).kinds && S.reviews.get(g.key).whys) && !noKinds.has(g.key));
   if (!todo.length) return;
   filling = true;
   try {
@@ -1207,6 +1289,7 @@ async function fillKinds(games) {
         const game = await loadGame(g);
         if (!rated(game)) throw new Error('analyse incomplète');
         review.kinds = kindsCode(game.verdicts);
+        review.whys = whysCode(game);
         await store.set('reviews', g.key, review);
       } catch {
         noKinds.add(g.key);
@@ -1223,13 +1306,19 @@ async function fillKinds(games) {
 
 // Les parties passent l'une après l'autre. Une partie ouverte passe avant : la file attend qu'on revienne
 // à la liste, et l'analyse interrompue reprend où elle s'était arrêtée.
-const batch = { keys: [], total: 0, done: 0, analysed: 0, spent: 0, running: false, stop: false, failed: false };
+const batch = { keys: [], total: 0, done: 0, analysed: 0, spent: 0, running: false, stop: false, failed: false, auto: false };
 
-function startBatch() {
-  if (batch.running) return;
-  const keys = trendGames().filter((g) => !analysed(g)).map((g) => g.key);
+function startBatch(keys, auto = false) {
   if (!keys.length) return;
-  Object.assign(batch, { keys, total: keys.length, done: 0, analysed: 0, spent: 0, running: true, stop: false, failed: false });
+  if (batch.running) {
+    // Déjà en route : les parties demandées rejoignent la file, les récentes devant.
+    const more = keys.filter((k) => !batch.keys.includes(k));
+    batch.keys = auto ? [...more, ...batch.keys] : [...batch.keys, ...more];
+    batch.total += more.length;
+    batch.auto &&= auto;
+    return paintBatch();
+  }
+  Object.assign(batch, { keys, total: keys.length, done: 0, analysed: 0, spent: 0, running: true, stop: false, failed: false, auto });
   paintBatch();
   runBatch()
     .catch((error) => console.error(error))
@@ -1245,8 +1334,27 @@ function stopBatch() {
   if (job?.batch) job.controller.abort();
 }
 
+// Les parties des sept derniers jours s'analysent toutes seules, une fois que Stockfish a déjà servi
+// (sinon, ouvrir l'app suffirait à lancer 7 Mo de téléchargement).
+const unreadable = new Set();
+let autoPaused = false; // arrêtée à la main : elle attend le prochain lancement
+function autoAnalyse() {
+  if (!prefs.get('auto', true) || autoPaused || batch.stop && batch.running || batch.failed || !S.reviews.size) return;
+  startBatch(
+    S.games
+      .filter((g) => g.mine && !g.imported && !analysed(g) && !unreadable.has(g.key) && g.at > Date.now() - 7 * DAY)
+      .map((g) => g.key)
+      .filter((k) => !(batch.running && batch.keys.includes(k))),
+    true
+  );
+}
+
 async function runBatch() {
   let failures = 0;
+  const settleKey = (key) => {
+    batch.keys = batch.keys.filter((k) => k !== key);
+    batch.done++;
+  };
   while (batch.keys.length && !batch.stop) {
     if (S.game || job || document.visibilityState !== 'visible') {
       await sleep(1000);
@@ -1258,22 +1366,22 @@ async function runBatch() {
     if (record && !analysed(record)) {
       try {
         game = await loadGame(record);
-      } catch { /* illisible : on passe */ }
+      } catch {
+        unreadable.add(key);
+      }
     }
     if (!game) {
-      batch.keys.shift();
-      batch.done++;
+      settleKey(key);
       paintBatch();
       continue;
     }
     if (batch.stop || S.game || job) continue;
     const started = Date.now();
-    const running = startAnalysis(game);
+    const running = startAnalysis(game, { quiet: batch.auto });
     job.batch = true;
     await running;
     if (game.status === 'idle') continue; // interrompue : elle reprendra où elle en est
-    batch.keys.shift();
-    batch.done++;
+    settleKey(key);
     if (game.status === 'done') {
       batch.analysed++;
       batch.spent += Date.now() - started;
@@ -1289,17 +1397,19 @@ async function runBatch() {
 function paintBatch() {
   const note = $('#batchNote');
   note.hidden = !batch.running;
-  if (batch.running) note.textContent = `Analyse de tes parties\u00a0: ${batch.done} sur ${batch.total}`;
+  if (batch.running) note.textContent = `Analyse de tes ${batch.auto ? 'nouvelles ' : ''}parties\u00a0: ${batch.done} sur ${batch.total}`;
   if (!$('#trendsSheet').open) return;
 
   const games = trendGames();
   const missing = games.filter((g) => !analysed(g)).length;
   const go = $('#tBatchGo');
   let text;
+  const queued = batch.running ? games.filter((g) => !analysed(g) && !batch.keys.includes(g.key) && !unreadable.has(g.key)).length : 0;
   if (batch.running) {
     const left = batch.analysed ? `, encore environ ${duration((batch.spent / batch.analysed) * batch.keys.length)}` : '';
     text = batch.stop ? 'Arrêt de l’analyse…' : `Analyse en cours\u00a0: ${batch.done} sur ${batch.total}${left}. Garde l’app ouverte\u00a0; tu peux fermer cette fiche.`;
-    go.textContent = 'Arrêter';
+    go.textContent = batch.auto && queued ? (queued > 1 ? `Analyser aussi les ${queued} autres` : 'Analyser aussi la partie restante') : 'Arrêter';
+    go.dataset.act = batch.auto && queued ? 'more' : 'stop';
     go.hidden = batch.stop;
   } else {
     const done = games.length - missing;
@@ -1310,9 +1420,16 @@ function paintBatch() {
       : done ? `${done} sur ${plural(games.length, 'partie analysée', 'parties analysées')}.`
       : ''; // le bloc Précision le dit déjà
     go.textContent = missing === 1 ? 'Analyser la partie restante' : done ? `Analyser les ${missing} autres` : `Analyser les ${missing} parties`;
+    go.dataset.act = 'more';
     go.hidden = !missing;
   }
   setHtml($('#tBatchText'), text);
+}
+
+// Ouvre une partie depuis une fiche, directement au coup concerné.
+function openFrom(button) {
+  document.querySelectorAll('dialog[open]').forEach((d) => d.close());
+  openGame(button.dataset.key, { ply: Number(button.dataset.ply) });
 }
 
 async function openTrends() {
@@ -1339,6 +1456,166 @@ async function loadOlder() {
 }
 
 /* ================================================================== */
+/* Répertoire d'ouvertures                                             */
+/* ================================================================== */
+
+const R = { side: 'w', path: [], tree: null, turn: 0 };
+let miniBoard = null;
+
+async function openRepertoire() {
+  const games = trendGames().filter((g) => !g.imported || g.timed);
+  R.side = games.filter((g) => g.me === 'b').length > games.length / 2 ? 'b' : 'w';
+  R.pool = games;
+  miniBoard ??= new Board($('#rBoard'));
+  openSheet('#repSheet');
+  await growTree();
+}
+
+async function growTree() {
+  const turn = ++R.turn;
+  R.path = [];
+  R.tree = null;
+  paintRep();
+  const tree = await buildRepertoire(R.pool.filter((g) => g.me === R.side), R.side);
+  if (turn !== R.turn) return; // l'autre couleur a été demandée entre-temps
+  R.tree = tree;
+  paintRep();
+}
+
+function wdl(r) {
+  return `<span class="t-wdl" role="img" aria-label="${plural(r.win, 'victoire', 'victoires')}, ${plural(r.draw, 'nulle', 'nulles')}, ${plural(r.loss, 'défaite', 'défaites')}">${[
+    ['win', 'w'],
+    ['draw', 'd'],
+    ['loss', 'l'],
+  ]
+    .filter(([k]) => r[k])
+    .map(([k, c]) => `<span class="${c}" style="flex-grow:${r[k]}">${r[k]}</span>`)
+    .join('')}</span>`;
+}
+
+// « 3. Cf3 » pour le coup qui suit `ply` demi-coups.
+const numbered = (ply, text) => `${(ply >> 1) + 1}${ply % 2 ? '…' : '.'} ${san(text)}`;
+const lineText = (path) => path.map((m, i) => (i % 2 ? san(m) : numbered(i, m))).join(' ');
+
+// La note que ce coup reçoit le plus souvent, si c'est une erreur.
+function usualFault(list) {
+  const seen = {};
+  let n = 0;
+  for (const { g, ply } of list) {
+    const code = S.reviews.get(g.key)?.kinds;
+    if (!code || !analysed(g)) continue;
+    const kind = KIND_ORDER[code.charCodeAt(ply) - 97];
+    if (!kind) continue;
+    n++;
+    seen[kind] = (seen[kind] || 0) + 1;
+  }
+  const [kind, times] = Object.entries(seen).sort((a, b) => b[1] - a[1])[0] ?? [];
+  return times > n / 2 && isFault({ kind }) ? kind : null;
+}
+
+function paintRep() {
+  setHtml(
+    $('#rSides'),
+    [['w', 'Blancs'], ['b', 'Noirs']]
+      .map(([id, label]) => `<button type="button" data-side="${id}" aria-pressed="${R.side === id}">Avec les ${label}</button>`)
+      .join('')
+  );
+  const tree = R.tree;
+  const found = tree && walkTo(tree, R.path);
+  const at = found?.at;
+  miniBoard.show({ fen: `${at?.key ?? ROOT} 0 1`, flipped: R.side === 'b', move: found?.last ?? null, kind: null, better: null, slide: true });
+  setHtml(
+    $('#rPath'),
+    `<button type="button" data-to="0"${R.path.length ? '' : ' aria-current="true"'}>Début</button>${R.path
+      .map((m, i) => `<button type="button" data-to="${i + 1}"${i === R.path.length - 1 ? ' aria-current="true"' : ''}>${i % 2 ? san(m) : numbered(i, m)}</button>`)
+      .join('')}`
+  );
+  $('#rPath').scrollLeft = 1e6;
+  if (!tree) return setHtml($('#rBody'), '<p class="t-note">Lecture de tes parties…</p>');
+  if (!at?.games.length) return setHtml($('#rBody'), '<p class="t-note">Aucune partie avec cette couleur.</p>');
+
+  const ply = R.path.length;
+  const mine = at.turn === R.side;
+  const all = results(at.games);
+  let html = '';
+  if (ply) {
+    // Un nom seulement quand (presque) toutes les parties passées par ici sont de la même ouverture :
+    // après 1. e4, rien n'est encore décidé.
+    const names = new Map();
+    for (const { g } of at.games) names.set(family(g.opening), (names.get(family(g.opening)) || 0) + 1);
+    const [first, count] = [...names].sort((a, b) => b[1] - a[1])[0];
+    const name = ply > 1 && count >= at.games.length * 0.9 ? first : 'Résultats à partir d’ici';
+    html += `<div class="r-here"><p class="t-op"><b>${esc(name)}</b><small>${plural(all.n, 'partie', 'parties')}</small></p>${wdl(all)}</div>`;
+  }
+
+  const moves = [...at.moves.values()].sort((a, b) => b.games.length - a.games.length);
+  if (moves.length) {
+    html += `<h4>${mine ? 'Tes coups ici' : ply ? 'Les réponses adverses' : 'Leur premier coup'}</h4><ul class="r-moves">${moves
+      .map((m) => {
+        const r = results(m.games);
+        const fault = mine && usualFault(m.games);
+        const note = [`${plural(r.n, 'partie', 'parties')}`, !m.book && 'hors théorie'].filter(Boolean).join(', ');
+        return `<li><button type="button" data-san="${esc(m.san)}"><span class="r-san">${numbered(ply, m.san)}${
+          fault ? ` ${mark(fault)}<span class="vh">${KINDS[fault].label}</span>` : ''
+        }</span><small>${note}</small>${wdl(r)}</button></li>`;
+      })
+      .join('')}</ul>`;
+  }
+  if (mine) {
+    const others = bookMoves(at.key).filter((m) => !at.moves.has(m));
+    if (others.length && (ply || !moves.length)) {
+      html += `<p class="t-note">La théorie connaît aussi : ${others.slice(0, 8).map(san).join(', ')}${others.length > 8 ? '…' : '.'}</p>`;
+    }
+  }
+  if (ply && (at.games.length <= 3 || !moves.length)) {
+    html += `<h4>${at.games.length > 1 ? 'Les parties' : 'La partie'}</h4><ul class="r-games">${at.games
+      .slice(0, 8)
+      .map(({ g, ply: k }) => `<li><button type="button" data-key="${esc(g.key)}" data-ply="${k}"><span>${esc(g.how)} contre ${esc((g.me === 'w' ? g.black : g.white).name)}</span><small>${shortDay.format(g.at)}</small></button></li>`)
+      .join('')}</ul>`;
+  }
+  if (!ply && tree.left.games) {
+    const { games, plies, byMe } = tree.left;
+    html += `<h4>Là où tu quittes la théorie</h4><p class="t-note">Tes parties suivent des ouvertures connues pendant ${num.format(Math.round((plies / games / 2) * 10) / 10)} coups en moyenne. C’est toi qui en sors en premier dans ${pct((byMe / games) * 100)} des cas.</p>
+      <ul class="r-moves">${(tree.exits.some((x) => x.games.length > 1) ? tree.exits.filter((x) => x.games.length > 1) : tree.exits)
+        .slice(0, 6)
+        .map((x) => {
+          const r = results(x.games);
+          const fault = usualFault(x.games);
+          return `<li><button type="button" data-path="${esc(JSON.stringify(x.path))}"><span class="r-san">${numbered(x.path.length, x.san)}${
+            fault ? ` ${mark(fault)}<span class="vh">${KINDS[fault].label}</span>` : ''
+          }</span><small>${plural(r.n, 'fois', 'fois')}</small>${x.path.length ? `<span class="r-line">après ${lineText(x.path)}</span>` : ''}${wdl(r)}</button></li>`;
+        })
+        .join('')}</ul>`;
+  }
+  setHtml($('#rBody'), html);
+}
+
+function repGo(path) {
+  R.path = path;
+  paintRep();
+  $('#repSheet .sheet-body').scrollTop = 0;
+}
+
+$('#tRep').addEventListener('click', openRepertoire);
+$('#rSides').addEventListener('click', (e) => {
+  const side = e.target.closest('button')?.dataset.side;
+  if (!side || side === R.side) return;
+  R.side = side;
+  growTree();
+});
+$('#rPath').addEventListener('click', (e) => {
+  const button = e.target.closest('button');
+  if (button) repGo(R.path.slice(0, Number(button.dataset.to)));
+});
+$('#rBody').addEventListener('click', (e) => {
+  const button = e.target.closest('button');
+  if (!button) return;
+  if (button.dataset.key) openFrom(button);
+  else if (button.dataset.san) repGo([...R.path, button.dataset.san]);
+  else if (button.dataset.path) repGo(JSON.parse(button.dataset.path));
+});
+
+/* ================================================================== */
 /* Feuilles : ouverture, fermeture en tirant vers le bas               */
 /* ================================================================== */
 
@@ -1355,7 +1632,7 @@ for (const sheet of document.querySelectorAll('.sheet')) {
   $('.close', sheet).addEventListener('click', () => sheet.close());
   sheet.addEventListener('click', (e) => e.target === sheet && sheet.close());
   sheet.addEventListener('close', () => {
-    document.documentElement.classList.toggle('locked', !!S.game);
+    document.documentElement.classList.toggle('locked', !!S.game || !!$('dialog[open]'));
     // iOS décale parfois la page quand le clavier se referme.
     window.scrollTo(0, window.scrollY);
   });
@@ -1419,7 +1696,30 @@ $('#tFilters').addEventListener('click', (e) => {
   S.filter = button.dataset.pace;
   renderList(); // la liste suit, et redessine les tendances
 });
-$('#tBatchGo').addEventListener('click', () => (batch.running ? stopBatch() : startBatch()));
+$('#tBatchGo').addEventListener('click', (e) => {
+  if (e.currentTarget.dataset.act === 'stop') {
+    autoPaused = true;
+    stopBatch();
+  } else {
+    batch.failed = false;
+    startBatch(trendGames().filter((g) => !analysed(g)).map((g) => g.key));
+  }
+});
+$('#auto').checked = prefs.get('auto', true);
+$('#auto').addEventListener('change', (e) => {
+  prefs.set('auto', e.target.checked);
+  autoPaused = false;
+  if (e.target.checked) autoAnalyse();
+  else if (batch.auto) stopBatch();
+});
+$('#tWhys').addEventListener('toggle', (e) => {
+  const id = e.target.dataset?.why;
+  if (id) e.target.open ? openedWhy.add(id) : openedWhy.delete(id);
+}, true);
+$('#tWhys').addEventListener('click', (e) => {
+  const button = e.target.closest('button');
+  if (button) openFrom(button);
+});
 $('#tMore').addEventListener('click', () => loadOlder().catch(() => {}));
 $('#tOps').addEventListener('toggle', (e) => {
   const side = e.target.dataset?.side;
@@ -1664,7 +1964,7 @@ document.addEventListener('visibilitychange', () => {
     if (job && saveTimer) save(job.game);
     return;
   }
-  if (job) keepAwake(true);
+  if (job && !job.quiet) keepAwake(true);
   // On revient de chess.com : la partie qu'on vient de finir doit être en haut de la liste.
   if (Date.now() - readAt > 20000) refresh();
 });

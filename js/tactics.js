@@ -2,9 +2,9 @@
 // On compte les échanges case par case, avec les seules prises légales (une pièce clouée au roi ne prend pas).
 import { Chess } from '../vendor/chess.js';
 
-const VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+export const VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 const PIECES = new Set(['n', 'b', 'r', 'q']);
-const index = (square) => (8 - Number(square[1])) * 16 + 'abcdefgh'.indexOf(square[0]);
+export const index = (square) => (8 - Number(square[1])) * 16 + 'abcdefgh'.indexOf(square[0]);
 
 function* squares(chess, color, skipPawns) {
   for (let i = 0; i < 120; i++) {
@@ -17,7 +17,7 @@ const worth = (type) => (type ? VALUE[type] : 0);
 
 // Matériel que le camp au trait gagne en prenant sur cette case, reprises comprises.
 // Comme à l'échiquier, chacun prend d'abord avec sa pièce la moins chère, et le roi en dernier.
-function exchange(chess, to) {
+export function exchange(chess, to) {
   const us = chess._turn;
   const cost = (m) => (m.piece === 'k' ? 99 : VALUE[m.piece]) - worth(m.promotion) / 10;
   const takers = chess._moves({ legal: false }).filter((m) => m.to === to && m.captured);
@@ -31,7 +31,7 @@ function exchange(chess, to) {
 }
 
 // Joue `look` comme si c'était à `color` de jouer.
-function asIf(chess, color, look) {
+export function asIf(chess, color, look) {
   const turn = chess._turn;
   chess._turn = color;
   const result = look();
